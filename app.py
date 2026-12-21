@@ -1,3 +1,4 @@
+from datetime import datetime
 import re
 from urllib.parse import urljoin
 from flask import Flask, Response, abort
@@ -9,7 +10,7 @@ MASTER_URL = (
     "https://tv8.daioncdn.net/tv8/tv8.m3u8"
     "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
 )
-ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8/"
+ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -36,13 +37,9 @@ QUALITY_MAP = {
     "360p": ("640x360", "360p"),
 }
 
-# 3 satır geride 1 ile başlayan timestamp
 LOOKBACK_TS_RE = re.compile(r"(?<!\d)(1\d{8,})(?:\.\d+)?(?!\d)")
-
-# URL içinde '-' ve '.ts' öncesinde 1 ile başlayıp 0 ile biten timestamp
 URL_TS_RE = re.compile(r"(?:^|[_/])(1\d*0)(?=-|\.ts$)")
-
-# Bitiş satırında '.' öncesi sayısal değer
+ISO_DT_RE = re.compile(r"#EXT-X-PROGRAM-DATE-TIME:([^\s]+)")
 DOT_NUM_RE = re.compile(r"(\d+)(?:\.\d+)?")
 
 
@@ -73,8 +70,8 @@ def extract_url_timestamp(url: str) -> str | None:
     path = url.split("?", 1)[0]
     if not path.endswith(".ts"):
         return None
-    stem = path.rsplit("/", 1)[-1][:-3]  # .ts öncesi
-    base = stem.split("-", 1)[0]         # ilk '-' öncesi
+    stem = path.rsplit("/", 1)[-1][:-3]
+    base = stem.split("-", 1)[0]
     match = URL_TS_RE.search(base)
     return match.group(1) if match else None
 
@@ -88,8 +85,34 @@ def find_lookback_timestamp(raw_lines: list[str], seg_idx: int, lookback: int = 
     return None
 
 
+def find_program_date_epoch(raw_lines: list[str], seg_idx: int) -> int | None:
+    for i in range(seg_idx - 1, -1, -1):
+        match = ISO_DT_RE.search(raw_lines[i])
+        if match:
+            iso = match.group(1).replace("Z", "+00:00")
+            try:
+                return int(datetime.fromisoformat(iso).timestamp())
+            except ValueError:
+                return None
+    return None
+
+
+def strip_existing_adv(line: str) -> str:
+    # Daha önce eklenmiş ADV etiketleri varsa yinelenmesini önle
+    return re.sub(r",ADV-(?:IN|OUT|TYPE)=[^,\s]+", "", line)
+
+
 def ensure_no_desc(line: str) -> str:
-    return line if "no desc" in line else f"{line}, no desc"
+    line = strip_existing_adv(line)
+    if "no desc" in line:
+        return line
+    if line.startswith("#EXTINF:"):
+        parts = line.split(",", 1)
+        if len(parts) == 1:
+            return f"{line}, no desc"
+        desc = parts[1].strip()
+        return f"{parts[0]}, {desc} no desc" if desc else f"{parts[0]}, no desc"
+    return f"{line},no desc"
 
 
 def append_after_no_desc(line: str, suffix: str) -> str:
@@ -108,8 +131,9 @@ def process_variant_playlist(content: str, quality: str) -> str:
     out_lines: list[str] = []
 
     in_crea = False
-    crea_start_ts: str | None = None
+    crea_start_ts: int | None = None
     last_crea_ts_ms: int | None = None
+    crea_segment_idx = 0
 
     for idx, raw in enumerate(raw_lines):
         line = raw.strip()
@@ -122,34 +146,37 @@ def process_variant_playlist(content: str, quality: str) -> str:
         if is_segment and "crea" in full_seg_url:
             url_ts = extract_url_timestamp(full_seg_url)
             lookback_ts = find_lookback_timestamp(raw_lines, idx, lookback=3)
+            iso_epoch = find_program_date_epoch(raw_lines, idx)
 
             if not in_crea:
-                # İlk crea segmenti
+                # Yeni crea bloğu başlangıcı
                 in_crea = True
-                chosen_ts = url_ts or lookback_ts
-                crea_start_ts = chosen_ts
+                crea_segment_idx = 1
 
-                if chosen_ts:
-                    last_crea_ts_ms = int(chosen_ts) * 1000
-                    seg_out = f"{ERA_BASE}/tv8_{quality}-{chosen_ts}_era.ts"
+                chosen_ts_str = url_ts or lookback_ts or (str(iso_epoch) if iso_epoch is not None else None)
+                if chosen_ts_str:
+                    crea_start_ts = int(chosen_ts_str)
+                    last_crea_ts_ms = crea_start_ts * 1000
+                    seg_out = f"{ERA_BASE}/tv8_{quality}-{chosen_ts_str}_era.ts"
                 else:
+                    crea_start_ts = None
+                    last_crea_ts_ms = None
                     seg_out = full_seg_url
 
                 set_last_extinf_suffix(out_lines, ",ADV-IN=0,ADV-TYPE=ADV")
                 out_lines.append(seg_out)
             else:
-                # İlk crea sonrası segmentler: +10 saniye (10000 ms)
-                seg_ts_3_back = find_lookback_timestamp(raw_lines, idx, lookback=3)
-                if seg_ts_3_back:
-                    last_crea_ts_ms = (int(seg_ts_3_back) + 10) * 1000
-                    ts_val = str(last_crea_ts_ms // 1000)
-                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
-                elif last_crea_ts_ms is not None:
+                # Aynı crea bloğunun devamı: +10 saniye (10000 ms)
+                crea_segment_idx += 1
+                if last_crea_ts_ms is not None:
                     last_crea_ts_ms += 10_000
                     ts_val = str(last_crea_ts_ms // 1000)
                     seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
-                elif url_ts:
-                    ts_val = str(int(url_ts) + 10)
+                elif lookback_ts:
+                    ts_val = str(int(lookback_ts) + 10)
+                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
+                elif iso_epoch is not None:
+                    ts_val = str(iso_epoch + (crea_segment_idx - 1) * 10)
                     seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
                 else:
                     seg_out = full_seg_url
@@ -157,20 +184,27 @@ def process_variant_playlist(content: str, quality: str) -> str:
                 out_lines.append(seg_out)
             continue
 
-        # crea bittiği an
+        # crea bittiği an (normal bir segment geldiğinde)
         if in_crea and is_segment:
             in_crea = False
+            crea_segment_idx = 0
+
             lookback_text = "\n".join(raw_lines[max(0, idx - 3):idx])
             end_match = DOT_NUM_RE.search(lookback_text)
+            end_epoch = find_program_date_epoch(raw_lines, idx)
 
-            if crea_start_ts and end_match:
-                end_before_dot = end_match.group(1)
-                try:
-                    diff_val = int(end_before_dot) - int(crea_start_ts)
-                    if diff_val >= 0:
-                        set_last_extinf_suffix(out_lines, f",ADV-OUT={diff_val}000")
-                except ValueError:
-                    pass
+            if crea_start_ts is not None:
+                end_val: int | None = None
+                if end_match:
+                    candidate = int(end_match.group(1))
+                    # Gerçek epoch farkı mantıklıysa kullan
+                    if candidate >= crea_start_ts:
+                        end_val = candidate - crea_start_ts
+                if end_val is None and end_epoch is not None and end_epoch >= crea_start_ts:
+                    end_val = end_epoch - crea_start_ts
+
+                if end_val is not None:
+                    set_last_extinf_suffix(out_lines, f",ADV-OUT={end_val}000")
 
             crea_start_ts = None
             last_crea_ts_ms = None
