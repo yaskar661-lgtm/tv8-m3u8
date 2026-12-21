@@ -1,5 +1,7 @@
 from datetime import datetime
 import re
+import threading
+import time
 from urllib.parse import urljoin
 from flask import Flask, Response, abort
 import requests
@@ -38,11 +40,27 @@ QUALITY_MAP = {
     "360p": ("640x360", "360p"),
 }
 
+MASTER_TTL_SEC = 10.0
+VARIANT_TTL_SEC = 1.5
+HTTP_TIMEOUT = (3.0, 5.0)
+
 LOOKBACK_TS_RE = re.compile(r"(?<!\d)(1\d{8,})(?:\.\d+)?(?!\d)")
 URL_TS_RE = re.compile(r"(?:^|[_/])(1\d*0)(?=-|\.ts$)")
 ISO_DT_RE = re.compile(r"#EXT-X-PROGRAM-DATE-TIME:([^\s]+)")
-DOT_NUM_RE = re.compile(r"(\d+)(?:\.\d+)?")
-SEGMENT_TS_RE = re.compile(r"-(\d{10,})(?:_era)?\.ts(?:\?.*)?$")
+SEGMENT_TS_RE = re.compile(r"[_-](\d{10,})(?:_era)?\.ts(?:\?.*)?$")
+DISC_SEQ_RE = re.compile(r"#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)")
+MEDIA_SEQ_RE = re.compile(r"#EXT-X-MEDIA-SEQUENCE:(\d+)")
+CREA_UUID_RE = re.compile(r"/crea/([0-9a-fA-F-]{8,})/")
+ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+")
+
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
+
+STATE_LOCK = threading.Lock()
+MASTER_CACHE: dict[str, object] = {"expires": 0.0, "text": None, "variants": {}}
+VARIANT_CACHE: dict[str, tuple[float, str]] = {}
+VARIANT_LAST_GOOD_URL: dict[str, str] = {}
+CREA_START_CACHE: dict[str, dict[str, int]] = {}
 
 
 def to_epoch_ms(raw_ts: str) -> int:
@@ -67,26 +85,78 @@ def extract_segment_ts_ms(url: str) -> int | None:
 
 
 def fetch_text(url: str) -> str:
-    resp = requests.get(url, headers=HEADERS, timeout=10)
+    resp = SESSION.get(url, timeout=HTTP_TIMEOUT)
     resp.raise_for_status()
     return resp.text
 
 
-def resolve_variant_url(quality: str) -> str:
-    master_text = fetch_text(MASTER_URL)
+def get_master_and_variants() -> tuple[str, dict[str, str]]:
+    now = time.monotonic()
+    with STATE_LOCK:
+        cached_text = MASTER_CACHE["text"]
+        cached_variants = dict(MASTER_CACHE["variants"])
+        if cached_text is not None and now < float(MASTER_CACHE["expires"]):
+            return str(cached_text), cached_variants
+
+    try:
+        master_text = fetch_text(MASTER_URL)
+    except requests.RequestException:
+        with STATE_LOCK:
+            if MASTER_CACHE["text"] is not None:
+                return str(MASTER_CACHE["text"]), dict(MASTER_CACHE["variants"])
+        raise
+
     lines = [line.strip() for line in master_text.splitlines() if line.strip()]
-    res, name = QUALITY_MAP[quality]
+    variants: dict[str, str] = {}
+    fallback_url: str | None = None
 
-    for i, line in enumerate(lines):
-        if line.startswith("#EXT-X-STREAM-INF") and (res in line or f"NAME={name}" in line):
-            if i + 1 < len(lines):
-                return urljoin(MASTER_URL, lines[i + 1])
+    for quality, (res, name) in QUALITY_MAP.items():
+        matched: str | None = None
+        for i, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
+                candidate = urljoin(MASTER_URL, lines[i + 1])
+                if fallback_url is None:
+                    fallback_url = candidate
+                if res in line or f"NAME={name}" in line:
+                    matched = candidate
+                    break
+        if matched is None and fallback_url is not None:
+            matched = fallback_url
+        if matched is not None:
+            variants[quality] = matched
 
-    for i, line in enumerate(lines):
-        if line.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
-            return urljoin(MASTER_URL, lines[i + 1])
+    with STATE_LOCK:
+        MASTER_CACHE["text"] = master_text
+        MASTER_CACHE["variants"] = dict(variants)
+        MASTER_CACHE["expires"] = now + MASTER_TTL_SEC
+        for q, u in variants.items():
+            VARIANT_LAST_GOOD_URL[q] = u
 
-    raise ValueError("Varyant playlist bulunamadı.")
+    return master_text, variants
+
+
+def get_variant_playlist_cached(quality: str) -> str:
+    now = time.monotonic()
+    with STATE_LOCK:
+        cached = VARIANT_CACHE.get(quality)
+        if cached and now < cached[0]:
+            return cached[1]
+
+    try:
+        _, variants = get_master_and_variants()
+        variant_url = variants.get(quality) or VARIANT_LAST_GOOD_URL.get(quality)
+        if not variant_url:
+            raise ValueError("Varyant playlist bulunamadı.")
+        content = fetch_text(variant_url)
+    except requests.RequestException:
+        with STATE_LOCK:
+            if quality in VARIANT_CACHE:
+                return VARIANT_CACHE[quality][1]
+        raise
+
+    with STATE_LOCK:
+        VARIANT_CACHE[quality] = (now + VARIANT_TTL_SEC, content)
+    return content
 
 
 def extract_url_timestamp(url: str) -> str | None:
@@ -102,6 +172,8 @@ def extract_url_timestamp(url: str) -> str | None:
 def find_lookback_timestamp(raw_lines: list[str], seg_idx: int, lookback: int = 3) -> str | None:
     window = raw_lines[max(0, seg_idx - lookback):seg_idx]
     for line in reversed(window):
+        if "EXT-X-MEDIA-SEQUENCE" in line or "EXT-X-TARGETDURATION" in line:
+            continue
         match = LOOKBACK_TS_RE.search(line)
         if match:
             return match.group(1)
@@ -112,7 +184,9 @@ def find_program_date_epoch_ms(raw_lines: list[str], seg_idx: int) -> int | None
     for i in range(seg_idx - 1, -1, -1):
         match = ISO_DT_RE.search(raw_lines[i])
         if match:
-            iso = match.group(1).replace("Z", "+00:00")
+            iso = match.group(1).strip()
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
             try:
                 return int(round(datetime.fromisoformat(iso).timestamp() * 1000))
             except ValueError:
@@ -120,42 +194,99 @@ def find_program_date_epoch_ms(raw_lines: list[str], seg_idx: int) -> int | None
     return None
 
 
-def strip_existing_adv(line: str) -> str:
-    return re.sub(r",ADV-(?:IN|OUT|TYPE)=[^,\s]+", "", line)
+def extract_sequence_value(raw_lines: list[str], regex: re.Pattern[str]) -> int:
+    for line in raw_lines:
+        m = regex.search(line.strip())
+        if m:
+            return int(m.group(1))
+    return 0
 
 
-def ensure_no_desc(line: str) -> str:
-    line = strip_existing_adv(line)
-    if "no desc" in line:
-        return line
-    if line.startswith("#EXTINF:"):
-        parts = line.split(",", 1)
-        if len(parts) == 1:
-            return f"{line}, no desc"
-        desc = parts[1].strip()
-        return f"{parts[0]}, {desc} no desc" if desc else f"{parts[0]}, no desc"
-    return f"{line},no desc"
+def parse_extinf_line(line: str) -> tuple[str, str, list[str]]:
+    """#EXTINF satırını (duration_part, base_desc, adv_tokens) olarak ayırır."""
+    if not line.startswith("#EXTINF:"):
+        return line, "", []
+
+    body = line[len("#EXTINF:"):]
+    if "," not in body:
+        return f"#EXTINF:{body}", "no desc", []
+
+    dur_raw, rest = body.split(",", 1)
+    adv_tokens = [t.strip() for t in ADV_PAIR_RE.findall(rest)]
+    cleaned_rest = ADV_PAIR_RE.sub("", rest)
+    cleaned_rest = re.sub(r"\s*,\s*", ",", cleaned_rest).strip(" ,")
+
+    if not cleaned_rest:
+        desc = "no desc"
+    elif "no desc" not in cleaned_rest:
+        desc = f"{cleaned_rest} no desc"
+    else:
+        desc = cleaned_rest
+
+    return f"#EXTINF:{dur_raw.strip()}", desc, adv_tokens
 
 
-def append_after_no_desc(line: str, suffix: str) -> str:
-    return f"{ensure_no_desc(line)}{suffix}"
+def format_extinf_line(dur_part: str, desc: str, adv_tokens: list[str]) -> str:
+    tokens = [desc]
+    for tok in adv_tokens:
+        if tok not in tokens:
+            tokens.append(tok)
+    return f"{dur_part}, {','.join(tokens)}"
 
 
-def set_last_extinf_suffix(out_lines: list[str], suffix: str) -> None:
+def upsert_extinf_adv(out_lines: list[str], target_idx: int, new_tokens: list[str]) -> None:
+    if target_idx < 0 or target_idx >= len(out_lines):
+        return
+    if not out_lines[target_idx].startswith("#EXTINF:"):
+        return
+
+    dur_part, desc, existing = parse_extinf_line(out_lines[target_idx])
+    merged: dict[str, str] = {}
+    for tok in existing:
+        key = tok.split("=", 1)[0]
+        merged[key] = tok
+    for tok in new_tokens:
+        key = tok.split("=", 1)[0]
+        merged[key] = tok
+
+    out_lines[target_idx] = format_extinf_line(dur_part, desc, list(merged.values()))
+
+
+def find_last_extinf_index(out_lines: list[str]) -> int | None:
     for i in range(len(out_lines) - 1, -1, -1):
-        if out_lines[i].startswith("#EXTINF"):
-            out_lines[i] = append_after_no_desc(out_lines[i], suffix)
-            return
+        if out_lines[i].startswith("#EXTINF:"):
+            return i
+    return None
+
+
+def get_or_set_crea_start(quality: str, block_key: str, candidate_ms: int) -> int:
+    with STATE_LOCK:
+        q_cache = CREA_START_CACHE.setdefault(quality, {})
+        if block_key in q_cache:
+            return q_cache[block_key]
+        q_cache[block_key] = candidate_ms
+        if len(q_cache) > 128:
+            for k in list(q_cache.keys())[:-128]:
+                q_cache.pop(k, None)
+        return candidate_ms
 
 
 def process_variant_playlist(content: str, quality: str) -> str:
     raw_lines = content.splitlines()
     out_lines: list[str] = []
 
+    base_disc_seq = extract_sequence_value(raw_lines, DISC_SEQ_RE)
+    base_media_seq = extract_sequence_value(raw_lines, MEDIA_SEQ_RE)
+    disc_count = 0
+    seg_count = 0
+
     in_crea = False
+    crea_block_key: str | None = None
     crea_start_ts_ms: int | None = None
+    crea_anchor_epoch_ms: int | None = None
     last_crea_ts_ms: int | None = None
-    last_emitted_ts_ms: int | None = None
+    last_era_ts_ms: int | None = None
+    last_crea_extinf_idx: int | None = None
     crea_segment_idx = 0
 
     for idx, raw in enumerate(raw_lines):
@@ -163,8 +294,14 @@ def process_variant_playlist(content: str, quality: str) -> str:
         if not line:
             continue
 
-        if line.startswith("#EXTINF"):
-            out_lines.append(ensure_no_desc(line))
+        if line == "#EXT-X-DISCONTINUITY":
+            disc_count += 1
+            out_lines.append(line)
+            continue
+
+        if line.startswith("#EXTINF:"):
+            dur_part, desc, adv_tokens = parse_extinf_line(line)
+            out_lines.append(format_extinf_line(dur_part, desc, adv_tokens))
             continue
 
         if line.startswith("#"):
@@ -172,39 +309,51 @@ def process_variant_playlist(content: str, quality: str) -> str:
             continue
 
         full_seg_url = urljoin(MASTER_URL, line)
+        current_media_seq = base_media_seq + seg_count
+        seg_count += 1
 
         if "crea" in full_seg_url:
             url_ts = extract_url_timestamp(full_seg_url)
             lookback_ts = find_lookback_timestamp(raw_lines, idx, lookback=3)
             iso_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
+            uuid_match = CREA_UUID_RE.search(full_seg_url)
+            crea_uuid = uuid_match.group(1) if uuid_match else f"disc-{base_disc_seq + disc_count}"
+
+            last_extinf_idx = find_last_extinf_index(out_lines)
 
             if not in_crea:
                 in_crea = True
                 crea_segment_idx = 1
+                crea_block_key = f"{crea_uuid}:{base_disc_seq + disc_count}"
 
                 chosen_ts_str = url_ts or lookback_ts
                 if chosen_ts_str:
-                    base_ms = snap_to_10s_ms(to_epoch_ms(chosen_ts_str))
+                    raw_base_ms = snap_to_10s_ms(to_epoch_ms(chosen_ts_str))
                 elif iso_epoch_ms is not None:
-                    base_ms = snap_to_10s_ms(iso_epoch_ms)
+                    raw_base_ms = snap_to_10s_ms(iso_epoch_ms)
                 else:
-                    base_ms = None
+                    raw_base_ms = None
 
-                if base_ms is not None:
-                    # Önceki segment damgasının gerisine düşmesini engelle
-                    if last_emitted_ts_ms is not None and base_ms <= last_emitted_ts_ms:
-                        base_ms = snap_to_10s_ms(last_emitted_ts_ms) + 10_000
+                if raw_base_ms is not None:
+                    cached_start_ms = get_or_set_crea_start(quality, crea_block_key, raw_base_ms)
+                    base_ms = cached_start_ms
+                    if last_era_ts_ms is not None and base_ms <= last_era_ts_ms:
+                        base_ms = last_era_ts_ms + 10_000
 
-                    crea_start_ts_ms = base_ms
+                    crea_start_ts_ms = cached_start_ms
+                    crea_anchor_epoch_ms = iso_epoch_ms if iso_epoch_ms is not None else cached_start_ms
                     last_crea_ts_ms = base_ms
-                    last_emitted_ts_ms = base_ms
+                    last_era_ts_ms = base_ms
                     seg_out = build_era_url(quality, base_ms)
                 else:
                     crea_start_ts_ms = None
+                    crea_anchor_epoch_ms = iso_epoch_ms
                     last_crea_ts_ms = None
                     seg_out = full_seg_url
 
-                set_last_extinf_suffix(out_lines, ",ADV-IN=0,ADV-TYPE=ADV")
+                if last_extinf_idx is not None:
+                    upsert_extinf_adv(out_lines, last_extinf_idx, ["ADV-IN=0", "ADV-TYPE=ADV"])
+                    last_crea_extinf_idx = last_extinf_idx
                 out_lines.append(seg_out)
             else:
                 crea_segment_idx += 1
@@ -216,47 +365,44 @@ def process_variant_playlist(content: str, quality: str) -> str:
                     next_ms = None
 
                 if next_ms is not None:
-                    if last_emitted_ts_ms is not None and next_ms <= last_emitted_ts_ms:
-                        next_ms = last_emitted_ts_ms + 10_000
+                    if last_era_ts_ms is not None and next_ms <= last_era_ts_ms:
+                        next_ms = last_era_ts_ms + 10_000
                     last_crea_ts_ms = next_ms
-                    last_emitted_ts_ms = next_ms
+                    last_era_ts_ms = next_ms
                     seg_out = build_era_url(quality, next_ms)
                 else:
                     seg_out = full_seg_url
 
+                if last_extinf_idx is not None:
+                    last_crea_extinf_idx = last_extinf_idx
                 out_lines.append(seg_out)
             continue
 
-        # crea bittiği an (normal segment geldiğinde)
+        # crea bittiği an: ADV-OUT bilgisini son era.ts segmentinin #EXTINF satırına yaz
         if in_crea:
             in_crea = False
             crea_segment_idx = 0
 
-            lookback_text = "\n".join(raw_lines[max(0, idx - 3):idx])
-            end_match = DOT_NUM_RE.search(lookback_text)
             end_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
+            anchor_ms = crea_anchor_epoch_ms if crea_anchor_epoch_ms is not None else crea_start_ts_ms
 
-            if crea_start_ts_ms is not None:
-                diff_ms: int | None = None
-                if end_match:
-                    candidate_ms = to_epoch_ms(end_match.group(1))
-                    if candidate_ms >= crea_start_ts_ms:
-                        diff_ms = candidate_ms - crea_start_ts_ms
-                if diff_ms is None and end_epoch_ms is not None and end_epoch_ms >= crea_start_ts_ms:
-                    diff_ms = end_epoch_ms - crea_start_ts_ms
+            if anchor_ms is not None and end_epoch_ms is not None and end_epoch_ms >= anchor_ms:
+                diff_ms = end_epoch_ms - anchor_ms
+                target_idx = last_crea_extinf_idx if last_crea_extinf_idx is not None else find_last_extinf_index(out_lines)
+                if target_idx is not None:
+                    upsert_extinf_adv(out_lines, target_idx, [f"ADV-OUT={diff_ms}"])
 
-                if diff_ms is not None:
-                    set_last_extinf_suffix(out_lines, f",ADV-OUT={diff_ms}")
-
+            crea_block_key = None
             crea_start_ts_ms = None
+            crea_anchor_epoch_ms = None
             last_crea_ts_ms = None
+            last_crea_extinf_idx = None
 
         seg_ts_ms = extract_segment_ts_ms(full_seg_url)
-        if seg_ts_ms is not None:
-            if last_emitted_ts_ms is not None and seg_ts_ms <= last_emitted_ts_ms:
-                seg_ts_ms = last_emitted_ts_ms + 10_000
-            last_emitted_ts_ms = seg_ts_ms
+        if seg_ts_ms is not None and (last_era_ts_ms is None or seg_ts_ms > last_era_ts_ms):
+            last_era_ts_ms = seg_ts_ms
 
+        _ = current_media_seq
         out_lines.append(full_seg_url)
 
     return "\n".join(out_lines) + "\n"
@@ -272,13 +418,11 @@ def variant(quality: str):
     if quality not in QUALITY_MAP:
         abort(404)
     try:
-        variant_url = resolve_variant_url(quality)
-        content = fetch_text(variant_url)
-        processed = process_variant_playlist(content, quality)
+        processed = process_variant_playlist(get_variant_playlist_cached(quality), quality)
         return Response(processed, mimetype="application/vnd.apple.mpegurl")
     except requests.RequestException as exc:
         return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
