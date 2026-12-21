@@ -9,7 +9,7 @@ MASTER_URL = (
     "https://tv8.daioncdn.net/tv8/tv8.m3u8"
     "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
 )
-ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8"
+ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8/"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
