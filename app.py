@@ -295,16 +295,19 @@ def get_or_set_crea_start(quality: str, block_key: str, candidate_ms: int) -> in
 
 
 def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
-    """Sondan max_segments adet segment bloğunu korur; header ve sequence değerlerini günceller."""
+    """Sondan max_segments adet (EXTINF + URL) kaydını bozmadan korur."""
     if max_segments <= 0:
         return out_lines
 
     header_lines: list[str] = []
     base_media_seq = 0
     base_disc_seq = 0
-    blocks: list[list[str]] = []
-    current_block: list[str] = []
-    seen_first_extinf = False
+
+    entries: list[dict[str, object]] = []
+    pending_tags: list[str] = []
+    current_extinf: str | None = None
+    current_tags: list[str] = []
+    seen_segment = False
 
     for line in out_lines:
         if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
@@ -318,59 +321,73 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
                 base_disc_seq = int(m.group(1))
             continue
 
-        if not seen_first_extinf and line.startswith("#"):
-            header_lines.append(line)
-            continue
-
         if line.startswith("#EXTINF:"):
-            seen_first_extinf = True
-            current_block.append(line)
-            continue
-
-        if line == "#EXT-X-DISCONTINUITY" and not current_block:
-            if blocks:
-                blocks[-1].append(line)
-            else:
-                header_lines.append(line)
+            seen_segment = True
+            current_extinf = line
+            current_tags = []
             continue
 
         if not line.startswith("#"):
-            current_block.append(line)
-            blocks.append(current_block)
-            current_block = []
+            if current_extinf is not None:
+                entries.append({
+                    "prefix_tags": pending_tags,
+                    "extinf": current_extinf,
+                    "inner_tags": current_tags,
+                    "url": line,
+                })
+                pending_tags = []
+                current_extinf = None
+                current_tags = []
             continue
 
-        current_block.append(line)
+        if not seen_segment:
+            header_lines.append(line)
+        elif current_extinf is not None:
+            current_tags.append(line)
+        else:
+            pending_tags.append(line)
 
-    if current_block:
-        blocks.append(current_block)
-
-    if len(blocks) <= max_segments:
+    if len(entries) <= max_segments:
         return out_lines
 
-    dropped = len(blocks) - max_segments
-    kept_blocks = blocks[-max_segments:]
+    dropped_entries = entries[:-max_segments]
+    kept_entries = entries[-max_segments:]
 
     dropped_disc = 0
-    for blk in blocks[:dropped]:
-        dropped_disc += sum(1 for ln in blk if ln == "#EXT-X-DISCONTINUITY")
+    for ent in dropped_entries:
+        prefix = ent["prefix_tags"]
+        inner = ent["inner_tags"]
+        if isinstance(prefix, list):
+            dropped_disc += sum(1 for t in prefix if t == "#EXT-X-DISCONTINUITY")
+        if isinstance(inner, list):
+            dropped_disc += sum(1 for t in inner if t == "#EXT-X-DISCONTINUITY")
 
-    new_media_seq = base_media_seq + dropped
+    new_media_seq = base_media_seq + len(dropped_entries)
     new_disc_seq = base_disc_seq + dropped_disc
 
     rebuilt: list[str] = []
+    inserted_seqs = False
     for ln in header_lines:
         rebuilt.append(ln)
-        if ln == "#EXT-X-VERSION:3":
+        if ln == "#EXT-X-VERSION:3" and not inserted_seqs:
             rebuilt.append(f"#EXT-X-MEDIA-SEQUENCE:{new_media_seq}")
             rebuilt.append(f"#EXT-X-DISCONTINUITY-SEQUENCE:{new_disc_seq}")
+            inserted_seqs = True
 
-    if "#EXT-X-VERSION:3" not in header_lines:
-        rebuilt.insert(1 if rebuilt and rebuilt[0] == "#EXTM3U" else 0, f"#EXT-X-MEDIA-SEQUENCE:{new_media_seq}")
-        rebuilt.insert(2 if rebuilt and rebuilt[0] == "#EXTM3U" else 1, f"#EXT-X-DISCONTINUITY-SEQUENCE:{new_disc_seq}")
+    if not inserted_seqs:
+        pos = 1 if rebuilt and rebuilt[0] == "#EXTM3U" else 0
+        rebuilt.insert(pos, f"#EXT-X-MEDIA-SEQUENCE:{new_media_seq}")
+        rebuilt.insert(pos + 1, f"#EXT-X-DISCONTINUITY-SEQUENCE:{new_disc_seq}")
 
-    for blk in kept_blocks:
-        rebuilt.extend(blk)
+    for ent in kept_entries:
+        prefix = ent["prefix_tags"]
+        inner = ent["inner_tags"]
+        if isinstance(prefix, list):
+            rebuilt.extend(prefix)
+        rebuilt.append(str(ent["extinf"]))
+        if isinstance(inner, list):
+            rebuilt.extend(inner)
+        rebuilt.append(str(ent["url"]))
 
     return rebuilt
 
