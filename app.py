@@ -11,6 +11,7 @@ MASTER_URL = (
     "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
 )
 ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8"
+ERA_SEP = "-"  # "_" istersen burayı değiştir
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -41,6 +42,16 @@ LOOKBACK_TS_RE = re.compile(r"(?<!\d)(1\d{8,})(?:\.\d+)?(?!\d)")
 URL_TS_RE = re.compile(r"(?:^|[_/])(1\d*0)(?=-|\.ts$)")
 ISO_DT_RE = re.compile(r"#EXT-X-PROGRAM-DATE-TIME:([^\s]+)")
 DOT_NUM_RE = re.compile(r"(\d+)(?:\.\d+)?")
+
+
+def snap_to_10s(ts: int, mode: str = "floor") -> int:
+    if mode == "round":
+        return int(round(ts / 10.0) * 10)
+    return (ts // 10) * 10
+
+
+def build_era_url(quality: str, ts: int) -> str:
+    return f"{ERA_BASE}/tv8_{quality}{ERA_SEP}{ts}_era.ts"
 
 
 def fetch_text(url: str) -> str:
@@ -91,14 +102,13 @@ def find_program_date_epoch(raw_lines: list[str], seg_idx: int) -> int | None:
         if match:
             iso = match.group(1).replace("Z", "+00:00")
             try:
-                return int(datetime.fromisoformat(iso).timestamp())
+                return int(round(datetime.fromisoformat(iso).timestamp()))
             except ValueError:
                 return None
     return None
 
 
 def strip_existing_adv(line: str) -> str:
-    # Daha önce eklenmiş ADV etiketleri varsa yinelenmesini önle
     return re.sub(r",ADV-(?:IN|OUT|TYPE)=[^,\s]+", "", line)
 
 
@@ -132,7 +142,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
     in_crea = False
     crea_start_ts: int | None = None
-    last_crea_ts_ms: int | None = None
+    last_crea_ts: int | None = None
     crea_segment_idx = 0
 
     for idx, raw in enumerate(raw_lines):
@@ -149,42 +159,38 @@ def process_variant_playlist(content: str, quality: str) -> str:
             iso_epoch = find_program_date_epoch(raw_lines, idx)
 
             if not in_crea:
-                # Yeni crea bloğu başlangıcı
                 in_crea = True
                 crea_segment_idx = 1
 
                 chosen_ts_str = url_ts or lookback_ts or (str(iso_epoch) if iso_epoch is not None else None)
                 if chosen_ts_str:
-                    crea_start_ts = int(chosen_ts_str)
-                    last_crea_ts_ms = crea_start_ts * 1000
-                    seg_out = f"{ERA_BASE}/tv8_{quality}-{chosen_ts_str}_era.ts"
+                    raw_ts = int(chosen_ts_str)
+                    snapped_ts = snap_to_10s(raw_ts, mode="floor")
+                    crea_start_ts = snapped_ts
+                    last_crea_ts = snapped_ts
+                    seg_out = build_era_url(quality, snapped_ts)
                 else:
                     crea_start_ts = None
-                    last_crea_ts_ms = None
+                    last_crea_ts = None
                     seg_out = full_seg_url
 
                 set_last_extinf_suffix(out_lines, ",ADV-IN=0,ADV-TYPE=ADV")
                 out_lines.append(seg_out)
             else:
-                # Aynı crea bloğunun devamı: +10 saniye (10000 ms)
                 crea_segment_idx += 1
-                if last_crea_ts_ms is not None:
-                    last_crea_ts_ms += 10_000
-                    ts_val = str(last_crea_ts_ms // 1000)
-                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
-                elif lookback_ts:
-                    ts_val = str(int(lookback_ts) + 10)
-                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
+                if last_crea_ts is not None:
+                    last_crea_ts += 10
+                    seg_out = build_era_url(quality, last_crea_ts)
                 elif iso_epoch is not None:
-                    ts_val = str(iso_epoch + (crea_segment_idx - 1) * 10)
-                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
+                    snapped_ts = snap_to_10s(iso_epoch, mode="floor") + (crea_segment_idx - 1) * 10
+                    last_crea_ts = snapped_ts
+                    seg_out = build_era_url(quality, snapped_ts)
                 else:
                     seg_out = full_seg_url
 
                 out_lines.append(seg_out)
             continue
 
-        # crea bittiği an (normal bir segment geldiğinde)
         if in_crea and is_segment:
             in_crea = False
             crea_segment_idx = 0
@@ -197,7 +203,6 @@ def process_variant_playlist(content: str, quality: str) -> str:
                 end_val: int | None = None
                 if end_match:
                     candidate = int(end_match.group(1))
-                    # Gerçek epoch farkı mantıklıysa kullan
                     if candidate >= crea_start_ts:
                         end_val = candidate - crea_start_ts
                 if end_val is None and end_epoch is not None and end_epoch >= crea_start_ts:
@@ -207,7 +212,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
                     set_last_extinf_suffix(out_lines, f",ADV-OUT={end_val}000")
 
             crea_start_ts = None
-            last_crea_ts_ms = None
+            last_crea_ts = None
 
         if line.startswith("#EXTINF"):
             line = ensure_no_desc(line)
