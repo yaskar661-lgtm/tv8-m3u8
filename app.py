@@ -61,6 +61,8 @@ MASTER_CACHE: dict[str, object] = {"expires": 0.0, "text": None, "variants": {}}
 VARIANT_CACHE: dict[str, tuple[float, str]] = {}
 VARIANT_LAST_GOOD_URL: dict[str, str] = {}
 CREA_START_CACHE: dict[str, dict[str, int]] = {}
+LAST_DISC_SEQ: dict[str, int] = {}
+ACTIVE_CREA_STATE: dict[str, dict[str, int | str | None]] = {}
 
 
 def to_epoch_ms(raw_ts: str) -> int:
@@ -180,17 +182,29 @@ def find_lookback_timestamp(raw_lines: list[str], seg_idx: int, lookback: int = 
     return None
 
 
+def parse_iso_epoch_ms(iso_raw: str) -> int | None:
+    iso = iso_raw.strip()
+    if iso.endswith("Z"):
+        iso = iso[:-1] + "+00:00"
+    try:
+        return int(round(datetime.fromisoformat(iso).timestamp() * 1000))
+    except ValueError:
+        return None
+
+
 def find_program_date_epoch_ms(raw_lines: list[str], seg_idx: int) -> int | None:
     for i in range(seg_idx - 1, -1, -1):
         match = ISO_DT_RE.search(raw_lines[i])
         if match:
-            iso = match.group(1).strip()
-            if iso.endswith("Z"):
-                iso = iso[:-1] + "+00:00"
-            try:
-                return int(round(datetime.fromisoformat(iso).timestamp() * 1000))
-            except ValueError:
-                return None
+            return parse_iso_epoch_ms(match.group(1))
+    return None
+
+
+def find_first_program_date_epoch_ms(raw_lines: list[str]) -> int | None:
+    for line in raw_lines:
+        match = ISO_DT_RE.search(line)
+        if match:
+            return parse_iso_epoch_ms(match.group(1))
     return None
 
 
@@ -203,7 +217,6 @@ def extract_sequence_value(raw_lines: list[str], regex: re.Pattern[str]) -> int:
 
 
 def parse_extinf_line(line: str) -> tuple[str, str, list[str]]:
-    """#EXTINF satırını (duration_part, base_desc, adv_tokens) olarak ayırır."""
     if not line.startswith("#EXTINF:"):
         return line, "", []
 
@@ -243,11 +256,9 @@ def upsert_extinf_adv(out_lines: list[str], target_idx: int, new_tokens: list[st
     dur_part, desc, existing = parse_extinf_line(out_lines[target_idx])
     merged: dict[str, str] = {}
     for tok in existing:
-        key = tok.split("=", 1)[0]
-        merged[key] = tok
+        merged[tok.split("=", 1)[0]] = tok
     for tok in new_tokens:
-        key = tok.split("=", 1)[0]
-        merged[key] = tok
+        merged[tok.split("=", 1)[0]] = tok
 
     out_lines[target_idx] = format_extinf_line(dur_part, desc, list(merged.values()))
 
@@ -277,6 +288,17 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
     base_disc_seq = extract_sequence_value(raw_lines, DISC_SEQ_RE)
     base_media_seq = extract_sequence_value(raw_lines, MEDIA_SEQ_RE)
+    window_start_ms = find_first_program_date_epoch_ms(raw_lines)
+
+    # İstekler arası DISCONTINUITY-SEQUENCE artışını kontrol et
+    disc_seq_jumped = False
+    with STATE_LOCK:
+        prev_disc_seq = LAST_DISC_SEQ.get(quality)
+        if prev_disc_seq is not None and base_disc_seq > prev_disc_seq:
+            disc_seq_jumped = True
+        LAST_DISC_SEQ[quality] = base_disc_seq
+        prev_crea = dict(ACTIVE_CREA_STATE.get(quality, {}))
+
     disc_count = 0
     seg_count = 0
 
@@ -288,6 +310,16 @@ def process_variant_playlist(content: str, quality: str) -> str:
     last_era_ts_ms: int | None = None
     last_crea_extinf_idx: int | None = None
     crea_segment_idx = 0
+
+    has_any_crea_in_window = any("crea" in ln for ln in raw_lines if not ln.startswith("#"))
+    pending_seq_jump_out_ms: int | None = None
+
+    if disc_seq_jumped and not has_any_crea_in_window and prev_crea:
+        anchor_prev = prev_crea.get("anchor_ms")
+        if isinstance(anchor_prev, int) and window_start_ms is not None and window_start_ms >= anchor_prev:
+            pending_seq_jump_out_ms = window_start_ms - anchor_prev
+        with STATE_LOCK:
+            ACTIVE_CREA_STATE.pop(quality, None)
 
     for idx, raw in enumerate(raw_lines):
         line = raw.strip()
@@ -309,7 +341,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
             continue
 
         full_seg_url = urljoin(MASTER_URL, line)
-        current_media_seq = base_media_seq + seg_count
+        _ = base_media_seq + seg_count
         seg_count += 1
 
         if "crea" in full_seg_url:
@@ -376,9 +408,16 @@ def process_variant_playlist(content: str, quality: str) -> str:
                 if last_extinf_idx is not None:
                     last_crea_extinf_idx = last_extinf_idx
                 out_lines.append(seg_out)
+
+            with STATE_LOCK:
+                ACTIVE_CREA_STATE[quality] = {
+                    "block_key": crea_block_key,
+                    "start_ms": crea_start_ts_ms,
+                    "anchor_ms": crea_anchor_epoch_ms,
+                    "disc_seq": base_disc_seq + disc_count,
+                }
             continue
 
-        # crea bittiği an: ADV-OUT bilgisini son era.ts segmentinin #EXTINF satırına yaz
         if in_crea:
             in_crea = False
             crea_segment_idx = 0
@@ -398,12 +437,20 @@ def process_variant_playlist(content: str, quality: str) -> str:
             last_crea_ts_ms = None
             last_crea_extinf_idx = None
 
+            with STATE_LOCK:
+                ACTIVE_CREA_STATE.pop(quality, None)
+
         seg_ts_ms = extract_segment_ts_ms(full_seg_url)
         if seg_ts_ms is not None and (last_era_ts_ms is None or seg_ts_ms > last_era_ts_ms):
             last_era_ts_ms = seg_ts_ms
 
-        _ = current_media_seq
         out_lines.append(full_seg_url)
+
+    # Pencere içinde crea kalmadan DISCONTINUITY-SEQUENCE arttıysa ilk segmentte kapanışı notla
+    if pending_seq_jump_out_ms is not None:
+        first_extinf = next((i for i, l in enumerate(out_lines) if l.startswith("#EXTINF:")), None)
+        if first_extinf is not None:
+            upsert_extinf_adv(out_lines, first_extinf, [f"ADV-OUT={pending_seq_jump_out_ms}"])
 
     return "\n".join(out_lines) + "\n"
 
