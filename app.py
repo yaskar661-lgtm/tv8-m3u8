@@ -17,6 +17,8 @@ ERA_SEP = "-"
 
 # 0 = kırpma kapalı (tüm pencereyi korur); pozitif değer = sondan N segment tutar
 MAX_SEGMENTS = 0
+# 0 = sınırsız; pozitif değer = crea başlangıcı dışındaki iç DISCONTINUITY sınırı
+MAX_DISCONTINUITY_SEGMENTS = 0
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -294,6 +296,15 @@ def get_or_set_crea_start(quality: str, block_key: str, candidate_ms: int) -> in
         return candidate_ms
 
 
+def next_segment_is_crea(raw_lines: list[str], start_idx: int) -> bool:
+    for j in range(start_idx + 1, len(raw_lines)):
+        nxt = raw_lines[j].strip()
+        if not nxt or nxt.startswith("#"):
+            continue
+        return "crea" in urljoin(MASTER_URL, nxt)
+    return False
+
+
 def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
     """Sondan max_segments adet (EXTINF + URL) kaydını bozmadan korur."""
     if max_segments <= 0:
@@ -392,7 +403,12 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
     return rebuilt
 
 
-def process_variant_playlist(content: str, quality: str, max_segments: int = MAX_SEGMENTS) -> str:
+def process_variant_playlist(
+    content: str,
+    quality: str,
+    max_segments: int = MAX_SEGMENTS,
+    max_discontinuity_segments: int = MAX_DISCONTINUITY_SEGMENTS,
+) -> str:
     raw_lines = content.splitlines()
     out_lines: list[str] = []
 
@@ -420,6 +436,10 @@ def process_variant_playlist(content: str, quality: str, max_segments: int = MAX
     crea_segment_idx = 0
     just_exited_crea = False
 
+    pending_crea_entry_disc = False
+    crea_disc_seen_in_block = False
+    used_disc_in_crea = 0
+
     has_any_crea_in_window = any("crea" in ln for ln in raw_lines if not ln.startswith("#"))
     pending_seq_jump_out_ms: int | None = None
 
@@ -436,8 +456,22 @@ def process_variant_playlist(content: str, quality: str, max_segments: int = MAX
             continue
 
         if line == "#EXT-X-DISCONTINUITY":
-            disc_count += 1
-            out_lines.append(line)
+            if in_crea:
+                if not crea_disc_seen_in_block:
+                    crea_disc_seen_in_block = True
+                    disc_count += 1
+                    out_lines.append(line)
+                elif max_discontinuity_segments > 0 and used_disc_in_crea >= max_discontinuity_segments:
+                    continue
+                else:
+                    used_disc_in_crea += 1
+                    disc_count += 1
+                    out_lines.append(line)
+            else:
+                if next_segment_is_crea(raw_lines, idx):
+                    pending_crea_entry_disc = True
+                disc_count += 1
+                out_lines.append(line)
             continue
 
         if line.startswith("#EXTINF:"):
@@ -467,6 +501,9 @@ def process_variant_playlist(content: str, quality: str, max_segments: int = MAX
                 in_crea = True
                 just_exited_crea = False
                 crea_segment_idx = 1
+                crea_disc_seen_in_block = pending_crea_entry_disc
+                pending_crea_entry_disc = False
+                used_disc_in_crea = 0
                 crea_block_key = f"{channel_slug}:{crea_uuid}:{base_disc_seq + disc_count}"
 
                 chosen_ts_str = url_ts or lookback_ts
@@ -533,6 +570,9 @@ def process_variant_playlist(content: str, quality: str, max_segments: int = MAX
             in_crea = False
             just_exited_crea = True
             crea_segment_idx = 0
+            pending_crea_entry_disc = False
+            crea_disc_seen_in_block = False
+            used_disc_in_crea = 0
 
             end_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
             anchor_ms = crea_anchor_epoch_ms if crea_anchor_epoch_ms is not None else crea_start_ts_ms
@@ -549,6 +589,8 @@ def process_variant_playlist(content: str, quality: str, max_segments: int = MAX
 
             with STATE_LOCK:
                 ACTIVE_CREA_STATE.pop(quality, None)
+        else:
+            pending_crea_entry_disc = False
 
         seg_ts_ms = extract_segment_ts_ms(full_seg_url)
         if seg_ts_ms is not None:
@@ -583,15 +625,19 @@ def master():
 def variant(quality: str):
     if quality not in QUALITY_MAP:
         abort(404)
+
     raw_max = request.args.get("max_segments", "").strip()
-    max_segments = MAX_SEGMENTS
-    if raw_max.isdigit():
-        max_segments = int(raw_max)
+    max_segments = int(raw_max) if raw_max.isdigit() else MAX_SEGMENTS
+
+    raw_max_disc = request.args.get("max_discontinuity_segments", "").strip()
+    max_disc = int(raw_max_disc) if raw_max_disc.isdigit() else MAX_DISCONTINUITY_SEGMENTS
+
     try:
         processed = process_variant_playlist(
             get_variant_playlist_cached(quality),
             quality,
             max_segments=max_segments,
+            max_discontinuity_segments=max_disc,
         )
         return Response(processed, mimetype="application/vnd.apple.mpegurl")
     except requests.RequestException as exc:
