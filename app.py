@@ -131,7 +131,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
                 if chosen_ts:
                     last_crea_ts_ms = int(chosen_ts) * 1000
-                    seg_out = f"{ERA_BASE}/tv8_{quality}_{chosen_ts}_era.ts"
+                    seg_out = f"{ERA_BASE}/tv8_{quality}-{chosen_ts}_era.ts"
                 else:
                     seg_out = full_seg_url
 
@@ -143,14 +143,14 @@ def process_variant_playlist(content: str, quality: str) -> str:
                 if seg_ts_3_back:
                     last_crea_ts_ms = (int(seg_ts_3_back) + 10) * 1000
                     ts_val = str(last_crea_ts_ms // 1000)
-                    seg_out = f"{ERA_BASE}/tv8_{quality}_{ts_val}_era.ts"
+                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
                 elif last_crea_ts_ms is not None:
                     last_crea_ts_ms += 10_000
                     ts_val = str(last_crea_ts_ms // 1000)
-                    seg_out = f"{ERA_BASE}/tv8_{quality}_{ts_val}_era.ts"
+                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
                 elif url_ts:
                     ts_val = str(int(url_ts) + 10)
-                    seg_out = f"{ERA_BASE}/tv8_{quality}_{ts_val}_era.ts"
+                    seg_out = f"{ERA_BASE}/tv8_{quality}-{ts_val}_era.ts"
                 else:
                     seg_out = full_seg_url
 
