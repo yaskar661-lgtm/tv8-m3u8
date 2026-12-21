@@ -11,7 +11,7 @@ MASTER_URL = (
     "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
 )
 ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8"
-ERA_SEP = "-"  # "_" istersen burayı değiştir
+ERA_SEP = "-"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -44,14 +44,21 @@ ISO_DT_RE = re.compile(r"#EXT-X-PROGRAM-DATE-TIME:([^\s]+)")
 DOT_NUM_RE = re.compile(r"(\d+)(?:\.\d+)?")
 
 
-def snap_to_10s(ts: int, mode: str = "floor") -> int:
+def to_epoch_ms(raw_ts: str) -> int:
+    val = int(raw_ts)
+    # 13+ hane ise zaten ms, 10 hane ise saniye -> ms
+    return val if len(raw_ts) >= 13 else val * 1000
+
+
+def snap_to_10s_ms(ts_ms: int, mode: str = "floor") -> int:
+    step = 10_000
     if mode == "round":
-        return int(round(ts / 10.0) * 10)
-    return (ts // 10) * 10
+        return int(round(ts_ms / step) * step)
+    return (ts_ms // step) * step
 
 
-def build_era_url(quality: str, ts: int) -> str:
-    return f"{ERA_BASE}/tv8_{quality}{ERA_SEP}{ts}_era.ts"
+def build_era_url(quality: str, ts_ms: int) -> str:
+    return f"{ERA_BASE}/tv8_{quality}{ERA_SEP}{ts_ms}_era.ts"
 
 
 def fetch_text(url: str) -> str:
@@ -96,13 +103,13 @@ def find_lookback_timestamp(raw_lines: list[str], seg_idx: int, lookback: int = 
     return None
 
 
-def find_program_date_epoch(raw_lines: list[str], seg_idx: int) -> int | None:
+def find_program_date_epoch_ms(raw_lines: list[str], seg_idx: int) -> int | None:
     for i in range(seg_idx - 1, -1, -1):
         match = ISO_DT_RE.search(raw_lines[i])
         if match:
             iso = match.group(1).replace("Z", "+00:00")
             try:
-                return int(round(datetime.fromisoformat(iso).timestamp()))
+                return int(round(datetime.fromisoformat(iso).timestamp() * 1000))
             except ValueError:
                 return None
     return None
@@ -141,8 +148,8 @@ def process_variant_playlist(content: str, quality: str) -> str:
     out_lines: list[str] = []
 
     in_crea = False
-    crea_start_ts: int | None = None
-    last_crea_ts: int | None = None
+    crea_start_ts_ms: int | None = None
+    last_crea_ts_ms: int | None = None
     crea_segment_idx = 0
 
     for idx, raw in enumerate(raw_lines):
@@ -156,35 +163,40 @@ def process_variant_playlist(content: str, quality: str) -> str:
         if is_segment and "crea" in full_seg_url:
             url_ts = extract_url_timestamp(full_seg_url)
             lookback_ts = find_lookback_timestamp(raw_lines, idx, lookback=3)
-            iso_epoch = find_program_date_epoch(raw_lines, idx)
+            iso_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
 
             if not in_crea:
                 in_crea = True
                 crea_segment_idx = 1
 
-                chosen_ts_str = url_ts or lookback_ts or (str(iso_epoch) if iso_epoch is not None else None)
+                chosen_ts_str = url_ts or lookback_ts
                 if chosen_ts_str:
-                    raw_ts = int(chosen_ts_str)
-                    snapped_ts = snap_to_10s(raw_ts, mode="floor")
-                    crea_start_ts = snapped_ts
-                    last_crea_ts = snapped_ts
-                    seg_out = build_era_url(quality, snapped_ts)
+                    snapped_ms = snap_to_10s_ms(to_epoch_ms(chosen_ts_str), mode="floor")
+                elif iso_epoch_ms is not None:
+                    snapped_ms = snap_to_10s_ms(iso_epoch_ms, mode="floor")
                 else:
-                    crea_start_ts = None
-                    last_crea_ts = None
+                    snapped_ms = None
+
+                if snapped_ms is not None:
+                    crea_start_ts_ms = snapped_ms
+                    last_crea_ts_ms = snapped_ms
+                    seg_out = build_era_url(quality, snapped_ms)
+                else:
+                    crea_start_ts_ms = None
+                    last_crea_ts_ms = None
                     seg_out = full_seg_url
 
                 set_last_extinf_suffix(out_lines, ",ADV-IN=0,ADV-TYPE=ADV")
                 out_lines.append(seg_out)
             else:
                 crea_segment_idx += 1
-                if last_crea_ts is not None:
-                    last_crea_ts += 10
-                    seg_out = build_era_url(quality, last_crea_ts)
-                elif iso_epoch is not None:
-                    snapped_ts = snap_to_10s(iso_epoch, mode="floor") + (crea_segment_idx - 1) * 10
-                    last_crea_ts = snapped_ts
-                    seg_out = build_era_url(quality, snapped_ts)
+                if last_crea_ts_ms is not None:
+                    last_crea_ts_ms += 10_000
+                    seg_out = build_era_url(quality, last_crea_ts_ms)
+                elif iso_epoch_ms is not None:
+                    snapped_ms = snap_to_10s_ms(iso_epoch_ms, mode="floor") + (crea_segment_idx - 1) * 10_000
+                    last_crea_ts_ms = snapped_ms
+                    seg_out = build_era_url(quality, snapped_ms)
                 else:
                     seg_out = full_seg_url
 
@@ -197,22 +209,22 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
             lookback_text = "\n".join(raw_lines[max(0, idx - 3):idx])
             end_match = DOT_NUM_RE.search(lookback_text)
-            end_epoch = find_program_date_epoch(raw_lines, idx)
+            end_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
 
-            if crea_start_ts is not None:
-                end_val: int | None = None
+            if crea_start_ts_ms is not None:
+                diff_ms: int | None = None
                 if end_match:
-                    candidate = int(end_match.group(1))
-                    if candidate >= crea_start_ts:
-                        end_val = candidate - crea_start_ts
-                if end_val is None and end_epoch is not None and end_epoch >= crea_start_ts:
-                    end_val = end_epoch - crea_start_ts
+                    candidate_ms = to_epoch_ms(end_match.group(1))
+                    if candidate_ms >= crea_start_ts_ms:
+                        diff_ms = candidate_ms - crea_start_ts_ms
+                if diff_ms is None and end_epoch_ms is not None and end_epoch_ms >= crea_start_ts_ms:
+                    diff_ms = end_epoch_ms - crea_start_ts_ms
 
-                if end_val is not None:
-                    set_last_extinf_suffix(out_lines, f",ADV-OUT={end_val}000")
+                if diff_ms is not None:
+                    set_last_extinf_suffix(out_lines, f",ADV-OUT={diff_ms}")
 
-            crea_start_ts = None
-            last_crea_ts = None
+            crea_start_ts_ms = None
+            last_crea_ts_ms = None
 
         if line.startswith("#EXTINF"):
             line = ensure_no_desc(line)
