@@ -42,23 +42,28 @@ LOOKBACK_TS_RE = re.compile(r"(?<!\d)(1\d{8,})(?:\.\d+)?(?!\d)")
 URL_TS_RE = re.compile(r"(?:^|[_/])(1\d*0)(?=-|\.ts$)")
 ISO_DT_RE = re.compile(r"#EXT-X-PROGRAM-DATE-TIME:([^\s]+)")
 DOT_NUM_RE = re.compile(r"(\d+)(?:\.\d+)?")
+SEGMENT_TS_RE = re.compile(r"-(\d{10,})(?:_era)?\.ts(?:\?.*)?$")
 
 
 def to_epoch_ms(raw_ts: str) -> int:
     val = int(raw_ts)
-    # 13+ hane ise zaten ms, 10 hane ise saniye -> ms
     return val if len(raw_ts) >= 13 else val * 1000
 
 
-def snap_to_10s_ms(ts_ms: int, mode: str = "floor") -> int:
-    step = 10_000
-    if mode == "round":
-        return int(round(ts_ms / step) * step)
-    return (ts_ms // step) * step
+def snap_to_10s_ms(ts_ms: int) -> int:
+    return (ts_ms // 10_000) * 10_000
 
 
 def build_era_url(quality: str, ts_ms: int) -> str:
     return f"{ERA_BASE}/tv8_{quality}{ERA_SEP}{ts_ms}_era.ts"
+
+
+def extract_segment_ts_ms(url: str) -> int | None:
+    m = SEGMENT_TS_RE.search(url)
+    if not m:
+        return None
+    val = m.group(1)
+    return int(val) if len(val) >= 13 else int(val) * 1000
 
 
 def fetch_text(url: str) -> str:
@@ -150,6 +155,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
     in_crea = False
     crea_start_ts_ms: int | None = None
     last_crea_ts_ms: int | None = None
+    last_emitted_ts_ms: int | None = None
     crea_segment_idx = 0
 
     for idx, raw in enumerate(raw_lines):
@@ -157,10 +163,17 @@ def process_variant_playlist(content: str, quality: str) -> str:
         if not line:
             continue
 
-        is_segment = not line.startswith("#")
-        full_seg_url = urljoin(MASTER_URL, line) if is_segment else line
+        if line.startswith("#EXTINF"):
+            out_lines.append(ensure_no_desc(line))
+            continue
 
-        if is_segment and "crea" in full_seg_url:
+        if line.startswith("#"):
+            out_lines.append(line)
+            continue
+
+        full_seg_url = urljoin(MASTER_URL, line)
+
+        if "crea" in full_seg_url:
             url_ts = extract_url_timestamp(full_seg_url)
             lookback_ts = find_lookback_timestamp(raw_lines, idx, lookback=3)
             iso_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
@@ -171,16 +184,21 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
                 chosen_ts_str = url_ts or lookback_ts
                 if chosen_ts_str:
-                    snapped_ms = snap_to_10s_ms(to_epoch_ms(chosen_ts_str), mode="floor")
+                    base_ms = snap_to_10s_ms(to_epoch_ms(chosen_ts_str))
                 elif iso_epoch_ms is not None:
-                    snapped_ms = snap_to_10s_ms(iso_epoch_ms, mode="floor")
+                    base_ms = snap_to_10s_ms(iso_epoch_ms)
                 else:
-                    snapped_ms = None
+                    base_ms = None
 
-                if snapped_ms is not None:
-                    crea_start_ts_ms = snapped_ms
-                    last_crea_ts_ms = snapped_ms
-                    seg_out = build_era_url(quality, snapped_ms)
+                if base_ms is not None:
+                    # Önceki segment damgasının gerisine düşmesini engelle
+                    if last_emitted_ts_ms is not None and base_ms <= last_emitted_ts_ms:
+                        base_ms = snap_to_10s_ms(last_emitted_ts_ms) + 10_000
+
+                    crea_start_ts_ms = base_ms
+                    last_crea_ts_ms = base_ms
+                    last_emitted_ts_ms = base_ms
+                    seg_out = build_era_url(quality, base_ms)
                 else:
                     crea_start_ts_ms = None
                     last_crea_ts_ms = None
@@ -191,19 +209,26 @@ def process_variant_playlist(content: str, quality: str) -> str:
             else:
                 crea_segment_idx += 1
                 if last_crea_ts_ms is not None:
-                    last_crea_ts_ms += 10_000
-                    seg_out = build_era_url(quality, last_crea_ts_ms)
+                    next_ms = last_crea_ts_ms + 10_000
                 elif iso_epoch_ms is not None:
-                    snapped_ms = snap_to_10s_ms(iso_epoch_ms, mode="floor") + (crea_segment_idx - 1) * 10_000
-                    last_crea_ts_ms = snapped_ms
-                    seg_out = build_era_url(quality, snapped_ms)
+                    next_ms = snap_to_10s_ms(iso_epoch_ms) + (crea_segment_idx - 1) * 10_000
+                else:
+                    next_ms = None
+
+                if next_ms is not None:
+                    if last_emitted_ts_ms is not None and next_ms <= last_emitted_ts_ms:
+                        next_ms = last_emitted_ts_ms + 10_000
+                    last_crea_ts_ms = next_ms
+                    last_emitted_ts_ms = next_ms
+                    seg_out = build_era_url(quality, next_ms)
                 else:
                     seg_out = full_seg_url
 
                 out_lines.append(seg_out)
             continue
 
-        if in_crea and is_segment:
+        # crea bittiği an (normal segment geldiğinde)
+        if in_crea:
             in_crea = False
             crea_segment_idx = 0
 
@@ -226,8 +251,11 @@ def process_variant_playlist(content: str, quality: str) -> str:
             crea_start_ts_ms = None
             last_crea_ts_ms = None
 
-        if line.startswith("#EXTINF"):
-            line = ensure_no_desc(line)
+        seg_ts_ms = extract_segment_ts_ms(full_seg_url)
+        if seg_ts_ms is not None:
+            if last_emitted_ts_ms is not None and seg_ts_ms <= last_emitted_ts_ms:
+                seg_ts_ms = last_emitted_ts_ms + 10_000
+            last_emitted_ts_ms = seg_ts_ms
 
         out_lines.append(full_seg_url)
 
