@@ -89,7 +89,7 @@ def find_lookback_timestamp(raw_lines: list[str], seg_idx: int, lookback: int = 
 
 
 def ensure_no_desc(line: str) -> str:
-    return line if "no desc" in line else f"{line},no desc"
+    return line if "no desc" in line else f"{line}, no desc"
 
 
 def append_after_no_desc(line: str, suffix: str) -> str:
