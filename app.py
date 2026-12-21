@@ -9,7 +9,7 @@ MASTER_URL = (
     "https://tv8.daioncdn.net/tv8/tv8.m3u8"
     "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
 )
-ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8/"
+ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -36,7 +36,14 @@ QUALITY_MAP = {
     "360p": ("640x360", "360p"),
 }
 
-TS_REGEX = re.compile(r"\b(1\d{10,})\b")
+# 3 satır geride 1 ile başlayan timestamp
+LOOKBACK_TS_RE = re.compile(r"(?<!\d)(1\d{8,})(?:\.\d+)?(?!\d)")
+
+# URL içinde '-' ve '.ts' öncesinde 1 ile başlayıp 0 ile biten timestamp
+URL_TS_RE = re.compile(r"(?:^|[_/])(1\d*0)(?=-|\.ts$)")
+
+# Bitiş satırında '.' öncesi sayısal değer
+DOT_NUM_RE = re.compile(r"(\d+)(?:\.\d+)?")
 
 
 def fetch_text(url: str) -> str:
@@ -55,7 +62,6 @@ def resolve_variant_url(quality: str) -> str:
             if i + 1 < len(lines):
                 return urljoin(MASTER_URL, lines[i + 1])
 
-    # Eşleşme bulunamazsa ilk stream'e düş
     for i, line in enumerate(lines):
         if line.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
             return urljoin(MASTER_URL, lines[i + 1])
@@ -63,23 +69,47 @@ def resolve_variant_url(quality: str) -> str:
     raise ValueError("Varyant playlist bulunamadı.")
 
 
+def extract_url_timestamp(url: str) -> str | None:
+    path = url.split("?", 1)[0]
+    if not path.endswith(".ts"):
+        return None
+    stem = path.rsplit("/", 1)[-1][:-3]  # .ts öncesi
+    base = stem.split("-", 1)[0]         # ilk '-' öncesi
+    match = URL_TS_RE.search(base)
+    return match.group(1) if match else None
+
+
+def find_lookback_timestamp(raw_lines: list[str], seg_idx: int, lookback: int = 3) -> str | None:
+    window = raw_lines[max(0, seg_idx - lookback):seg_idx]
+    for line in reversed(window):
+        match = LOOKBACK_TS_RE.search(line)
+        if match:
+            return match.group(1)
+    return None
+
+
 def ensure_no_desc(line: str) -> str:
     return line if "no desc" in line else f"{line},no desc"
 
 
 def append_after_no_desc(line: str, suffix: str) -> str:
-    line = ensure_no_desc(line)
-    return f"{line}{suffix}"
+    return f"{ensure_no_desc(line)}{suffix}"
+
+
+def set_last_extinf_suffix(out_lines: list[str], suffix: str) -> None:
+    for i in range(len(out_lines) - 1, -1, -1):
+        if out_lines[i].startswith("#EXTINF"):
+            out_lines[i] = append_after_no_desc(out_lines[i], suffix)
+            return
 
 
 def process_variant_playlist(content: str, quality: str) -> str:
     raw_lines = content.splitlines()
-    out_lines = []
+    out_lines: list[str] = []
 
     in_crea = False
-    crea_seen_count = 0
-    last_crea_ts_ms = None
-    crea_start_ts = None
+    crea_start_ts: str | None = None
+    last_crea_ts_ms: int | None = None
 
     for idx, raw in enumerate(raw_lines):
         line = raw.strip()
@@ -90,60 +120,60 @@ def process_variant_playlist(content: str, quality: str) -> str:
         full_seg_url = urljoin(MASTER_URL, line) if is_segment else line
 
         if is_segment and "crea" in full_seg_url:
-            crea_seen_count += 1
-
-            # 3 satır geride 1 ile başlayan timestamp ara
-            lookback = "\n".join(raw_lines[max(0, idx - 3):idx])
-            match = TS_REGEX.search(lookback)
-            found_ts = match.group(1) if match else None
+            url_ts = extract_url_timestamp(full_seg_url)
+            lookback_ts = find_lookback_timestamp(raw_lines, idx, lookback=3)
 
             if not in_crea:
                 # İlk crea segmenti
                 in_crea = True
-                crea_start_ts = found_ts
-                if found_ts:
-                    last_crea_ts_ms = int(found_ts) * 1000
-                    seg_out = f"{ERA_BASE}/tv8_{quality}_{found_ts}_era.ts"
+                chosen_ts = url_ts or lookback_ts
+                crea_start_ts = chosen_ts
+
+                if chosen_ts:
+                    last_crea_ts_ms = int(chosen_ts) * 1000
+                    seg_out = f"{ERA_BASE}/tv8_{quality}_{chosen_ts}_era.ts"
                 else:
                     seg_out = full_seg_url
 
-                # Önceki satır EXTINF / tag ise ADV-IN ekle
-                if out_lines and out_lines[-1].startswith("#EXTINF"):
-                    out_lines[-1] = append_after_no_desc(out_lines[-1], ",ADV-IN=0,ADV-TYPE=ADV")
+                set_last_extinf_suffix(out_lines, ",ADV-IN=0,ADV-TYPE=ADV")
                 out_lines.append(seg_out)
             else:
-                # İlk crea sonrası segment: +10 saniye (10000 ms)
-                if last_crea_ts_ms is not None:
+                # İlk crea sonrası segmentler: +10 saniye (10000 ms)
+                seg_ts_3_back = find_lookback_timestamp(raw_lines, idx, lookback=3)
+                if seg_ts_3_back:
+                    last_crea_ts_ms = (int(seg_ts_3_back) + 10) * 1000
+                    ts_val = str(last_crea_ts_ms // 1000)
+                    seg_out = f"{ERA_BASE}/tv8_{quality}_{ts_val}_era.ts"
+                elif last_crea_ts_ms is not None:
                     last_crea_ts_ms += 10_000
                     ts_val = str(last_crea_ts_ms // 1000)
                     seg_out = f"{ERA_BASE}/tv8_{quality}_{ts_val}_era.ts"
-                elif found_ts:
-                    ts_val = str(int(found_ts) + 10)
+                elif url_ts:
+                    ts_val = str(int(url_ts) + 10)
                     seg_out = f"{ERA_BASE}/tv8_{quality}_{ts_val}_era.ts"
                 else:
                     seg_out = full_seg_url
+
                 out_lines.append(seg_out)
             continue
 
         # crea bittiği an
         if in_crea and is_segment:
             in_crea = False
-            lookback = "\n".join(raw_lines[max(0, idx - 3):idx])
-            end_match = re.search(r"(\d+)(?:\.\d+)?", lookback)
+            lookback_text = "\n".join(raw_lines[max(0, idx - 3):idx])
+            end_match = DOT_NUM_RE.search(lookback_text)
+
             if crea_start_ts and end_match:
                 end_before_dot = end_match.group(1)
                 try:
                     diff_val = int(end_before_dot) - int(crea_start_ts)
-                    if diff_val >= 0 and out_lines:
-                        for j in range(len(out_lines) - 1, -1, -1):
-                            if out_lines[j].startswith("#EXTINF"):
-                                out_lines[j] = append_after_no_desc(
-                                    out_lines[j], f",ADV-OUT={diff_val}000"
-                                )
-                                break
+                    if diff_val >= 0:
+                        set_last_extinf_suffix(out_lines, f",ADV-OUT={diff_val}000")
                 except ValueError:
                     pass
+
             crea_start_ts = None
+            last_crea_ts_ms = None
 
         if line.startswith("#EXTINF"):
             line = ensure_no_desc(line)
