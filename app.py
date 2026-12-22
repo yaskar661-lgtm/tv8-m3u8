@@ -1,4 +1,6 @@
-from datetime import datetime
+from __future__ import annotations
+
+import math
 import re
 import threading
 import time
@@ -12,13 +14,17 @@ MASTER_URL = (
     "https://tv8.daioncdn.net/tv8/tv8.m3u8"
     "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
 )
-ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof"
-ERA_SEP = "-"
+ERCDN_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof"
 
-# 0 = kırpma kapalı (tüm pencereyi korur); pozitif değer = sondan N segment tutar
+# 0 = kırpma kapalı; pozitif değer = sondan N segment tutar
 MAX_SEGMENTS = 0
 # 0 = sınırsız; pozitif değer = crea başlangıcı dışındaki iç DISCONTINUITY sınırı
 MAX_DISCONTINUITY_SEGMENTS = 0
+
+MASTER_TTL_SEC = 10.0
+VARIANT_TTL_SEC = 1.5
+ERCDN_CACHE_TTL_SEC = 1.5
+HTTP_TIMEOUT = (2.5, 4.0)
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -45,19 +51,11 @@ QUALITY_MAP = {
     "360p": ("640x360", "360p"),
 }
 
-MASTER_TTL_SEC = 10.0
-VARIANT_TTL_SEC = 1.5
-HTTP_TIMEOUT = (3.0, 5.0)
-
-LOOKBACK_TS_RE = re.compile(r"(?<!\d)(1\d{8,})(?:\.\d+)?(?!\d)")
-URL_TS_RE = re.compile(r"(?:^|[_/])(1\d*0)(?=-|\.ts$)")
-ISO_DT_RE = re.compile(r"#EXT-X-PROGRAM-DATE-TIME:([^\s]+)")
-SEGMENT_TS_RE = re.compile(r"[_-](\d{10,})(?:_era)?\.ts(?:\?.*)?$")
-DISC_SEQ_RE = re.compile(r"#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)")
+EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)(?:,(.*))?$")
 MEDIA_SEQ_RE = re.compile(r"#EXT-X-MEDIA-SEQUENCE:(\d+)")
-CREA_UUID_RE = re.compile(r"/crea/([0-9a-fA-F-]{8,})/")
-CHANNEL_SLUG_RE = re.compile(r"https?://[^/]+/([^/]+)/")
-ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+")
+DISC_SEQ_RE = re.compile(r"#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)")
+TARGET_DUR_RE = re.compile(r"^#EXT-X-TARGETDURATION:(\d+)")
+SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
@@ -66,38 +64,7 @@ STATE_LOCK = threading.Lock()
 MASTER_CACHE: dict[str, object] = {"expires": 0.0, "text": None, "variants": {}}
 VARIANT_CACHE: dict[str, tuple[float, str]] = {}
 VARIANT_LAST_GOOD_URL: dict[str, str] = {}
-CREA_START_CACHE: dict[str, dict[str, int]] = {}
-LAST_DISC_SEQ: dict[str, int] = {}
-ACTIVE_CREA_STATE: dict[str, dict[str, int | str | None]] = {}
-
-
-def to_epoch_ms(raw_ts: str) -> int:
-    val = int(raw_ts)
-    return val if len(raw_ts) >= 13 else val * 1000
-
-
-def snap_to_10s_ms(ts_ms: int) -> int:
-    return (ts_ms // 10_000) * 10_000
-
-
-def extract_channel_slug(url: str, fallback: str = "tv8") -> str:
-    m = CHANNEL_SLUG_RE.search(url)
-    if not m:
-        return fallback
-    slug = m.group(1).strip()
-    return slug or fallback
-
-
-def build_era_url(channel: str, quality: str, ts_ms: int) -> str:
-    return f"{ERA_BASE}/{channel}/{channel}_{quality}{ERA_SEP}{ts_ms}_era.ts"
-
-
-def extract_segment_ts_ms(url: str) -> int | None:
-    m = SEGMENT_TS_RE.search(url)
-    if not m:
-        return None
-    val = m.group(1)
-    return int(val) if len(val) >= 13 else int(val) * 1000
+ERCDN_CACHE: dict[str, tuple[float, str]] = {}
 
 
 def fetch_text(url: str) -> str:
@@ -106,12 +73,60 @@ def fetch_text(url: str) -> str:
     return resp.text
 
 
+def resolve_ercdn_base(name: str) -> str:
+    clean_name = name.strip().strip("/") or "tv8"
+    return f"{ERCDN_BASE}/{clean_name}/"
+
+
+def normalize_ercdn_manifest(raw_text: str, name: str) -> str:
+    """Önbelleğe almadan önce http/https içermeyen satırları Türknet base URL ile birleştirir."""
+    base_url = resolve_ercdn_base(name)
+    out_lines: list[str] = []
+    for raw in raw_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            out_lines.append(line)
+            continue
+        if SCHEME_RE.match(line):
+            out_lines.append(line)
+        else:
+            out_lines.append(urljoin(base_url, line.lstrip("/")))
+    return "\n".join(out_lines) + "\n"
+
+
+def fetch_ercdn_manifest_cached(name: str, quality: str = "1080p") -> str:
+    key = f"{name}:{quality}"
+    now = time.monotonic()
+
+    with STATE_LOCK:
+        cached = ERCDN_CACHE.get(key)
+        if cached and now < cached[0]:
+            return cached[1]
+
+    base_url = resolve_ercdn_base(name)
+    url = f"{base_url}{name}_{quality}.m3u8"
+    try:
+        raw_text = fetch_text(url)
+    except requests.RequestException:
+        with STATE_LOCK:
+            if key in ERCDN_CACHE:
+                return ERCDN_CACHE[key][1]
+        raise
+
+    normalized = normalize_ercdn_manifest(raw_text, name=name)
+    with STATE_LOCK:
+        ERCDN_CACHE[key] = (now + ERCDN_CACHE_TTL_SEC, normalized)
+    return normalized
+
+
 def get_master_and_variants() -> tuple[str, dict[str, str]]:
     now = time.monotonic()
     with STATE_LOCK:
         cached_text = MASTER_CACHE["text"]
-        cached_variants = dict(MASTER_CACHE["variants"])
-        if cached_text is not None and now < float(MASTER_CACHE["expires"]):
+        cached_variants = dict(MASTER_CACHE["variants"])  # type: ignore[arg-type]
+        if cached_text is not None and now < float(MASTER_CACHE["expires"]):  # type: ignore[arg-type]
             return str(cached_text), cached_variants
 
     try:
@@ -119,7 +134,7 @@ def get_master_and_variants() -> tuple[str, dict[str, str]]:
     except requests.RequestException:
         with STATE_LOCK:
             if MASTER_CACHE["text"] is not None:
-                return str(MASTER_CACHE["text"]), dict(MASTER_CACHE["variants"])
+                return str(MASTER_CACHE["text"]), dict(MASTER_CACHE["variants"])  # type: ignore[arg-type]
         raise
 
     lines = [line.strip() for line in master_text.splitlines() if line.strip()]
@@ -175,145 +190,50 @@ def get_variant_playlist_cached(quality: str) -> str:
     return content
 
 
-def extract_url_timestamp(url: str) -> str | None:
-    path = url.split("?", 1)[0]
-    if not path.endswith(".ts"):
-        return None
-    stem = path.rsplit("/", 1)[-1][:-3]
-    base = stem.split("-", 1)[0]
-    match = URL_TS_RE.search(base)
-    return match.group(1) if match else None
+def extract_tail_adv_records(
+    ercdn_manifest: str,
+    name: str,
+) -> list[tuple[list[str], str, str]]:
+    """ercdn manifestinin son satırlarından ADV içeren kayıtları sırayla döndürür."""
+    base_url = resolve_ercdn_base(name)
+    lines = [ln.strip() for ln in ercdn_manifest.splitlines() if ln.strip()]
+    records: list[tuple[list[str], str, str]] = []
 
+    pending_prefix: list[str] = []
+    current_extinf: str | None = None
 
-def find_lookback_timestamp(raw_lines: list[str], seg_idx: int, lookback: int = 3) -> str | None:
-    window = raw_lines[max(0, seg_idx - lookback):seg_idx]
-    for line in reversed(window):
-        if "EXT-X-MEDIA-SEQUENCE" in line or "EXT-X-TARGETDURATION" in line:
+    for ln in lines:
+        if ln.startswith("#EXTINF:"):
+            current_extinf = ln
             continue
-        match = LOOKBACK_TS_RE.search(line)
-        if match:
-            return match.group(1)
-    return None
-
-
-def parse_iso_epoch_ms(iso_raw: str) -> int | None:
-    iso = iso_raw.strip()
-    if iso.endswith("Z"):
-        iso = iso[:-1] + "+00:00"
-    try:
-        return int(round(datetime.fromisoformat(iso).timestamp() * 1000))
-    except ValueError:
-        return None
-
-
-def find_program_date_epoch_ms(raw_lines: list[str], seg_idx: int) -> int | None:
-    for i in range(seg_idx - 1, -1, -1):
-        match = ISO_DT_RE.search(raw_lines[i])
-        if match:
-            return parse_iso_epoch_ms(match.group(1))
-    return None
-
-
-def find_first_program_date_epoch_ms(raw_lines: list[str]) -> int | None:
-    for line in raw_lines:
-        match = ISO_DT_RE.search(line)
-        if match:
-            return parse_iso_epoch_ms(match.group(1))
-    return None
-
-
-def extract_sequence_value(raw_lines: list[str], regex: re.Pattern[str]) -> int:
-    for line in raw_lines:
-        m = regex.search(line.strip())
-        if m:
-            return int(m.group(1))
-    return 0
-
-
-def parse_extinf_line(line: str) -> tuple[str, str, list[str]]:
-    if not line.startswith("#EXTINF:"):
-        return line, "", []
-
-    body = line[len("#EXTINF:"):]
-    if "," not in body:
-        return f"#EXTINF:{body}", "no desc", []
-
-    dur_raw, rest = body.split(",", 1)
-    adv_tokens = [t.strip() for t in ADV_PAIR_RE.findall(rest)]
-    cleaned_rest = ADV_PAIR_RE.sub("", rest)
-    cleaned_rest = re.sub(r"\s*,\s*", ",", cleaned_rest).strip(" ,")
-
-    if not cleaned_rest:
-        desc = "no desc"
-    elif "no desc" not in cleaned_rest:
-        desc = f"{cleaned_rest} no desc"
-    else:
-        desc = cleaned_rest
-
-    return f"#EXTINF:{dur_raw.strip()}", desc, adv_tokens
-
-
-def format_extinf_line(dur_part: str, desc: str, adv_tokens: list[str]) -> str:
-    tokens = [desc]
-    for tok in adv_tokens:
-        if tok not in tokens:
-            tokens.append(tok)
-    return f"{dur_part}, {','.join(tokens)}"
-
-
-def upsert_extinf_adv(out_lines: list[str], target_idx: int, new_tokens: list[str]) -> None:
-    if target_idx < 0 or target_idx >= len(out_lines):
-        return
-    if not out_lines[target_idx].startswith("#EXTINF:"):
-        return
-
-    dur_part, desc, existing = parse_extinf_line(out_lines[target_idx])
-    merged: dict[str, str] = {}
-    for tok in existing:
-        merged[tok.split("=", 1)[0]] = tok
-    for tok in new_tokens:
-        merged[tok.split("=", 1)[0]] = tok
-
-    out_lines[target_idx] = format_extinf_line(dur_part, desc, list(merged.values()))
-
-
-def find_last_extinf_index(out_lines: list[str]) -> int | None:
-    for i in range(len(out_lines) - 1, -1, -1):
-        if out_lines[i].startswith("#EXTINF:"):
-            return i
-    return None
-
-
-def get_or_set_crea_start(quality: str, block_key: str, candidate_ms: int) -> int:
-    with STATE_LOCK:
-        q_cache = CREA_START_CACHE.setdefault(quality, {})
-        if block_key in q_cache:
-            return q_cache[block_key]
-        q_cache[block_key] = candidate_ms
-        if len(q_cache) > 128:
-            for k in list(q_cache.keys())[:-128]:
-                q_cache.pop(k, None)
-        return candidate_ms
-
-
-def next_segment_is_crea(raw_lines: list[str], start_idx: int) -> bool:
-    for j in range(start_idx + 1, len(raw_lines)):
-        nxt = raw_lines[j].strip()
-        if not nxt or nxt.startswith("#"):
+        if ln.startswith("#"):
+            pending_prefix.append(ln)
             continue
-        return "crea" in urljoin(MASTER_URL, nxt)
-    return False
+        if current_extinf is not None:
+            seg_url = ln if SCHEME_RE.match(ln) else urljoin(base_url, ln.lstrip("/"))
+            records.append((list(pending_prefix), current_extinf, seg_url))
+            pending_prefix = []
+            current_extinf = None
+
+    tail: list[tuple[list[str], str, str]] = []
+    for prefix, extinf, seg_url in reversed(records):
+        has_adv = ("ADV" in extinf) or any("ADV" in p for p in prefix)
+        if has_adv:
+            tail.append((prefix, extinf, seg_url))
+        elif tail:
+            break
+
+    tail.reverse()
+    return tail
 
 
 def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
-    """Sondan max_segments adet (EXTINF + URL) kaydını bozmadan korur."""
     if max_segments <= 0:
         return out_lines
 
     header_lines: list[str] = []
     base_media_seq = 0
     base_disc_seq = 0
-
     entries: list[dict[str, object]] = []
     pending_tags: list[str] = []
     current_extinf: str | None = None
@@ -331,13 +251,11 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
             if m:
                 base_disc_seq = int(m.group(1))
             continue
-
         if line.startswith("#EXTINF:"):
             seen_segment = True
             current_extinf = line
             current_tags = []
             continue
-
         if not line.startswith("#"):
             if current_extinf is not None:
                 entries.append({
@@ -350,7 +268,6 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
                 current_extinf = None
                 current_tags = []
             continue
-
         if not seen_segment:
             header_lines.append(line)
         elif current_extinf is not None:
@@ -366,12 +283,10 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
 
     dropped_disc = 0
     for ent in dropped_entries:
-        prefix = ent["prefix_tags"]
-        inner = ent["inner_tags"]
-        if isinstance(prefix, list):
-            dropped_disc += sum(1 for t in prefix if t == "#EXT-X-DISCONTINUITY")
-        if isinstance(inner, list):
-            dropped_disc += sum(1 for t in inner if t == "#EXT-X-DISCONTINUITY")
+        for key in ("prefix_tags", "inner_tags"):
+            tags = ent[key]
+            if isinstance(tags, list):
+                dropped_disc += sum(1 for t in tags if t == "#EXT-X-DISCONTINUITY")
 
     new_media_seq = base_media_seq + len(dropped_entries)
     new_disc_seq = base_disc_seq + dropped_disc
@@ -391,229 +306,128 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
         rebuilt.insert(pos + 1, f"#EXT-X-DISCONTINUITY-SEQUENCE:{new_disc_seq}")
 
     for ent in kept_entries:
-        prefix = ent["prefix_tags"]
-        inner = ent["inner_tags"]
-        if isinstance(prefix, list):
-            rebuilt.extend(prefix)
+        for key in ("prefix_tags", "inner_tags"):
+            tags = ent[key]
+            if isinstance(tags, list):
+                rebuilt.extend(tags)
         rebuilt.append(str(ent["extinf"]))
-        if isinstance(inner, list):
-            rebuilt.extend(inner)
         rebuilt.append(str(ent["url"]))
 
     return rebuilt
 
 
-def process_variant_playlist(
-    content: str,
-    quality: str,
+def splice_variant_with_ercdn(
+    source_m3u8: str,
+    name: str,
+    ercdn_m3u8: str | None = None,
     max_segments: int = MAX_SEGMENTS,
     max_discontinuity_segments: int = MAX_DISCONTINUITY_SEGMENTS,
 ) -> str:
-    raw_lines = content.splitlines()
-    out_lines: list[str] = []
+    src_lines = [ln.strip() for ln in source_m3u8.splitlines() if ln.strip()]
+    adv_records = extract_tail_adv_records(ercdn_m3u8, name=name) if ercdn_m3u8 else []
 
-    base_disc_seq = extract_sequence_value(raw_lines, DISC_SEQ_RE)
-    base_media_seq = extract_sequence_value(raw_lines, MEDIA_SEQ_RE)
-    window_start_ms = find_first_program_date_epoch_ms(raw_lines)
+    header: list[str] = []
+    items: list[tuple[list[str], str, str]] = []
+    pending_prefix: list[str] = []
+    current_extinf: str | None = None
+    seen_segment = False
 
-    disc_seq_jumped = False
-    with STATE_LOCK:
-        prev_disc_seq = LAST_DISC_SEQ.get(quality)
-        if prev_disc_seq is not None and base_disc_seq > prev_disc_seq:
-            disc_seq_jumped = True
-        LAST_DISC_SEQ[quality] = base_disc_seq
-        prev_crea = dict(ACTIVE_CREA_STATE.get(quality, {}))
-
-    disc_count = 0
-    seg_count = 0
-
-    in_crea = False
-    crea_block_key: str | None = None
-    crea_start_ts_ms: int | None = None
-    crea_anchor_epoch_ms: int | None = None
-    last_crea_ts_ms: int | None = None
-    last_era_ts_ms: int | None = None
-    crea_segment_idx = 0
-    just_exited_crea = False
-
-    pending_crea_entry_disc = False
-    crea_disc_seen_in_block = False
-    used_disc_in_crea = 0
-
-    has_any_crea_in_window = any("crea" in ln for ln in raw_lines if not ln.startswith("#"))
-    pending_seq_jump_out_ms: int | None = None
-
-    if disc_seq_jumped and not has_any_crea_in_window and prev_crea:
-        anchor_prev = prev_crea.get("anchor_ms")
-        if isinstance(anchor_prev, int) and window_start_ms is not None and window_start_ms >= anchor_prev:
-            pending_seq_jump_out_ms = window_start_ms - anchor_prev
-        with STATE_LOCK:
-            ACTIVE_CREA_STATE.pop(quality, None)
-
-    for idx, raw in enumerate(raw_lines):
-        line = raw.strip()
-        if not line:
+    for ln in src_lines:
+        if ln.startswith("#EXTINF:"):
+            seen_segment = True
+            current_extinf = ln
             continue
-
-        if line == "#EXT-X-DISCONTINUITY":
-            if in_crea:
-                if not crea_disc_seen_in_block:
-                    crea_disc_seen_in_block = True
-                    disc_count += 1
-                    out_lines.append(line)
-                elif max_discontinuity_segments > 0 and used_disc_in_crea >= max_discontinuity_segments:
-                    continue
-                else:
-                    used_disc_in_crea += 1
-                    disc_count += 1
-                    out_lines.append(line)
+        if ln.startswith("#"):
+            if not seen_segment:
+                header.append(ln)
             else:
-                if next_segment_is_crea(raw_lines, idx):
-                    pending_crea_entry_disc = True
-                disc_count += 1
-                out_lines.append(line)
+                pending_prefix.append(ln)
             continue
+        if current_extinf is not None:
+            full_url = urljoin(MASTER_URL, ln)
+            items.append((list(pending_prefix), current_extinf, full_url))
+            pending_prefix = []
+            current_extinf = None
 
-        if line.startswith("#EXTINF:"):
-            dur_part, desc, adv_tokens = parse_extinf_line(line)
-            out_lines.append(format_extinf_line(dur_part, desc, adv_tokens))
-            continue
+    out: list[str] = list(header)
+    in_crea = False
+    adv_idx = 0
+    used_inner_disc = 0
+    entry_disc_kept = False
 
-        if line.startswith("#"):
-            out_lines.append(line)
-            continue
+    for prefix, extinf, seg_url in items:
+        is_crea = "crea" in seg_url
 
-        full_seg_url = urljoin(MASTER_URL, line)
-        channel_slug = extract_channel_slug(full_seg_url, fallback="tv8")
-        _ = base_media_seq + seg_count
-        seg_count += 1
-
-        if "crea" in full_seg_url:
-            url_ts = extract_url_timestamp(full_seg_url)
-            lookback_ts = find_lookback_timestamp(raw_lines, idx, lookback=3)
-            iso_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
-            uuid_match = CREA_UUID_RE.search(full_seg_url)
-            crea_uuid = uuid_match.group(1) if uuid_match else f"disc-{base_disc_seq + disc_count}"
-
-            last_extinf_idx = find_last_extinf_index(out_lines)
-
+        if is_crea:
             if not in_crea:
                 in_crea = True
-                just_exited_crea = False
-                crea_segment_idx = 1
-                crea_disc_seen_in_block = pending_crea_entry_disc
-                pending_crea_entry_disc = False
-                used_disc_in_crea = 0
-                crea_block_key = f"{channel_slug}:{crea_uuid}:{base_disc_seq + disc_count}"
+                adv_idx = 0
+                used_inner_disc = 0
+                entry_disc_kept = False
 
-                chosen_ts_str = url_ts or lookback_ts
-                if chosen_ts_str:
-                    raw_base_ms = snap_to_10s_ms(to_epoch_ms(chosen_ts_str))
-                elif iso_epoch_ms is not None:
-                    raw_base_ms = snap_to_10s_ms(iso_epoch_ms)
-                else:
-                    raw_base_ms = None
+            if adv_records and adv_idx < len(adv_records):
+                adv_prefix, adv_extinf, adv_url = adv_records[adv_idx]
+                adv_idx += 1
 
-                if raw_base_ms is not None:
-                    cached_start_ms = get_or_set_crea_start(quality, crea_block_key, raw_base_ms)
-                    base_ms = cached_start_ms
-                    if last_era_ts_ms is not None and base_ms <= last_era_ts_ms:
-                        base_ms = last_era_ts_ms + 10_000
+                for p in prefix:
+                    if p == "#EXT-X-DISCONTINUITY":
+                        if not entry_disc_kept:
+                            entry_disc_kept = True
+                            if p not in out[-2:]:
+                                out.append(p)
+                        elif max_discontinuity_segments <= 0 or used_inner_disc < max_discontinuity_segments:
+                            used_inner_disc += 1
+                            if p not in out[-2:]:
+                                out.append(p)
+                    elif p not in out[-2:]:
+                        out.append(p)
 
-                    crea_start_ts_ms = cached_start_ms
-                    crea_anchor_epoch_ms = iso_epoch_ms if iso_epoch_ms is not None else cached_start_ms
-                    last_crea_ts_ms = base_ms
-                    last_era_ts_ms = base_ms
-                    seg_out = build_era_url(channel_slug, quality, base_ms)
-                else:
-                    crea_start_ts_ms = None
-                    crea_anchor_epoch_ms = iso_epoch_ms
-                    last_crea_ts_ms = None
-                    seg_out = full_seg_url
+                for ap in adv_prefix:
+                    if ap == "#EXT-X-DISCONTINUITY":
+                        if not entry_disc_kept:
+                            entry_disc_kept = True
+                            if ap not in out[-2:]:
+                                out.append(ap)
+                        elif max_discontinuity_segments <= 0 or used_inner_disc < max_discontinuity_segments:
+                            used_inner_disc += 1
+                            if ap not in out[-2:]:
+                                out.append(ap)
+                    elif ap not in out[-2:]:
+                        out.append(ap)
 
-                if last_extinf_idx is not None:
-                    upsert_extinf_adv(out_lines, last_extinf_idx, ["ADV-IN=0", "ADV-TYPE=ADV"])
-                out_lines.append(seg_out)
+                out.append(adv_extinf)
+                out.append(adv_url)
             else:
-                crea_segment_idx += 1
-                if last_crea_ts_ms is not None:
-                    next_ms = last_crea_ts_ms + 10_000
-                elif iso_epoch_ms is not None:
-                    next_ms = snap_to_10s_ms(iso_epoch_ms) + (crea_segment_idx - 1) * 10_000
-                else:
-                    next_ms = None
-
-                if next_ms is not None:
-                    if last_era_ts_ms is not None and next_ms <= last_era_ts_ms:
-                        next_ms = last_era_ts_ms + 10_000
-                    last_crea_ts_ms = next_ms
-                    last_era_ts_ms = next_ms
-                    seg_out = build_era_url(channel_slug, quality, next_ms)
-                else:
-                    seg_out = full_seg_url
-
-                out_lines.append(seg_out)
-
-            with STATE_LOCK:
-                ACTIVE_CREA_STATE[quality] = {
-                    "channel": channel_slug,
-                    "block_key": crea_block_key,
-                    "start_ms": crea_start_ts_ms,
-                    "anchor_ms": crea_anchor_epoch_ms,
-                    "disc_seq": base_disc_seq + disc_count,
-                }
+                # Kuyruktaki ADV satırları bittiyse fazladan segment eklemeden crea bloğunu atla
+                continue
             continue
 
-        last_extinf_idx = find_last_extinf_index(out_lines)
-
+        # crea bittiği an normal daioncdn içeriğine dön
         if in_crea:
             in_crea = False
-            just_exited_crea = True
-            crea_segment_idx = 0
-            pending_crea_entry_disc = False
-            crea_disc_seen_in_block = False
-            used_disc_in_crea = 0
+            adv_idx = 0
+            used_inner_disc = 0
+            entry_disc_kept = False
+            if "#EXT-X-DISCONTINUITY" not in prefix:
+                out.append("#EXT-X-DISCONTINUITY")
 
-            end_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
-            anchor_ms = crea_anchor_epoch_ms if crea_anchor_epoch_ms is not None else crea_start_ts_ms
+        out.extend(prefix)
+        out.append(extinf)
+        out.append(seg_url)
 
-            if anchor_ms is not None and end_epoch_ms is not None and end_epoch_ms >= anchor_ms:
-                diff_ms = end_epoch_ms - anchor_ms
-                if last_extinf_idx is not None:
-                    upsert_extinf_adv(out_lines, last_extinf_idx, [f"ADV-OUT={diff_ms}"])
+    max_dur = 10
+    for ln in out:
+        m = EXTINF_RE.match(ln)
+        if m:
+            max_dur = max(max_dur, math.ceil(float(m.group(1))))
 
-            crea_block_key = None
-            crea_start_ts_ms = None
-            crea_anchor_epoch_ms = None
-            last_crea_ts_ms = None
+    for i, ln in enumerate(out):
+        m = TARGET_DUR_RE.match(ln)
+        if m:
+            out[i] = f"#EXT-X-TARGETDURATION:{max(int(m.group(1)), max_dur)}"
 
-            with STATE_LOCK:
-                ACTIVE_CREA_STATE.pop(quality, None)
-        else:
-            pending_crea_entry_disc = False
-
-        seg_ts_ms = extract_segment_ts_ms(full_seg_url)
-        if seg_ts_ms is not None:
-            if just_exited_crea and last_era_ts_ms is not None and seg_ts_ms <= last_era_ts_ms:
-                seg_ts_ms = last_era_ts_ms + 10_000
-                full_seg_url = re.sub(
-                    r"([_-])\d{10,}(\.ts(?:\?.*)?)$",
-                    rf"\g<1>{seg_ts_ms}\2",
-                    full_seg_url,
-                )
-            if last_era_ts_ms is None or seg_ts_ms > last_era_ts_ms:
-                last_era_ts_ms = seg_ts_ms
-        just_exited_crea = False
-
-        out_lines.append(full_seg_url)
-
-    if pending_seq_jump_out_ms is not None:
-        first_extinf = next((i for i, l in enumerate(out_lines) if l.startswith("#EXTINF:")), None)
-        if first_extinf is not None:
-            upsert_extinf_adv(out_lines, first_extinf, [f"ADV-OUT={pending_seq_jump_out_ms}"])
-
-    out_lines = trim_leading_segments(out_lines, max_segments)
-    return "\n".join(out_lines) + "\n"
+    out = trim_leading_segments(out, max_segments)
+    return "\n".join(out) + "\n"
 
 
 @app.route("/master.m3u8")
@@ -629,19 +443,30 @@ def variant(quality: str):
     raw_max = request.args.get("max_segments", "").strip()
     max_segments = int(raw_max) if raw_max.isdigit() else MAX_SEGMENTS
 
-    raw_max_disc = request.args.get("max_discontinuity_segments", "").strip()
-    max_disc = int(raw_max_disc) if raw_max_disc.isdigit() else MAX_DISCONTINUITY_SEGMENTS
+    raw_disc = request.args.get("max_discontinuity_segments", "").strip()
+    max_disc = int(raw_disc) if raw_disc.isdigit() else MAX_DISCONTINUITY_SEGMENTS
+
+    channel = request.args.get("channel", "tv8").strip().lower() or "tv8"
 
     try:
-        processed = process_variant_playlist(
-            get_variant_playlist_cached(quality),
-            quality,
-            max_segments=max_segments,
-            max_discontinuity_segments=max_disc,
-        )
-        return Response(processed, mimetype="application/vnd.apple.mpegurl")
+        source_m3u8 = get_variant_playlist_cached(quality)
     except requests.RequestException as exc:
         return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
+
+    ercdn_m3u8: str | None = None
+    try:
+        ercdn_m3u8 = fetch_ercdn_manifest_cached(channel, quality=quality)
+    except requests.RequestException:
+        ercdn_m3u8 = None
+
+    rendered = splice_variant_with_ercdn(
+        source_m3u8=source_m3u8,
+        name=channel,
+        ercdn_m3u8=ercdn_m3u8,
+        max_segments=max_segments,
+        max_discontinuity_segments=max_disc,
+    )
+    return Response(rendered, mimetype="application/vnd.apple.mpegurl")
 
 
 if __name__ == "__main__":
