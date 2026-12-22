@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
 import math
 import re
 import threading
@@ -25,6 +26,7 @@ MASTER_TTL_SEC = 10.0
 VARIANT_TTL_SEC = 1.5
 ERCDN_CACHE_TTL_SEC = 1.5
 HTTP_TIMEOUT = (2.5, 4.0)
+SLOT_SECONDS = Decimal("10")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -38,7 +40,7 @@ MASTER_M3U8 = """#EXTM3U
 tv8_1080p.m3u8
 #EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=950000,BANDWIDTH=1050000,NAME=720p,RESOLUTION=1280x720
 tv8_720p.m3u8
-#EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=700000,BANDWIDTH=800000,NAME=480p,RESOLUTION=854x480
+#EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=700000,BANDWIDTH=854x480,NAME=480p,RESOLUTION=854x480
 tv8_480p.m3u8
 #EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=500000,BANDWIDTH=550000,NAME=360p,RESOLUTION=640x360
 tv8_360p.m3u8
@@ -52,6 +54,8 @@ QUALITY_MAP = {
 }
 
 EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)(?:,(.*))?$")
+ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+")
+ADV_OUT_RE = re.compile(r"ADV-OUT=(\d+)", re.IGNORECASE)
 MEDIA_SEQ_RE = re.compile(r"#EXT-X-MEDIA-SEQUENCE:(\d+)")
 DISC_SEQ_RE = re.compile(r"#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)")
 TARGET_DUR_RE = re.compile(r"^#EXT-X-TARGETDURATION:(\d+)")
@@ -190,6 +194,64 @@ def get_variant_playlist_cached(quality: str) -> str:
     return content
 
 
+def to_decimal_dur(raw: str | Decimal | float) -> Decimal:
+    return raw if isinstance(raw, Decimal) else Decimal(str(raw))
+
+
+def dur_to_ms(dur: Decimal) -> int:
+    return int((dur * Decimal("1000")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def remainder_from_normal_dur(normal_dur: Decimal) -> tuple[Decimal, int]:
+    clamped = max(Decimal("0"), min(SLOT_SECONDS, normal_dur))
+    rem_sec = (SLOT_SECONDS - clamped).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    return rem_sec, dur_to_ms(rem_sec)
+
+
+def parse_extinf(line: str) -> tuple[Decimal, str, list[str]]:
+    m = EXTINF_RE.match(line.strip())
+    if not m:
+        return SLOT_SECONDS, "no desc", []
+    dur = to_decimal_dur(m.group(1))
+    rest = (m.group(2) or "").strip()
+    adv = [t.strip() for t in ADV_PAIR_RE.findall(rest)]
+    cleaned = ADV_PAIR_RE.sub("", rest)
+    cleaned = re.sub(r"\s*,\s*", ",", cleaned).strip(" ,")
+    desc = cleaned if cleaned else "no desc"
+    if "no desc" not in desc:
+        desc = f"{desc} no desc"
+    return dur, desc, adv
+
+
+def format_extinf(dur: Decimal, desc: str, adv: list[str]) -> str:
+    parts = [desc] + [t for t in adv if t not in desc]
+    return f"#EXTINF:{dur:.6f}, {','.join(parts)}"
+
+
+def upsert_adv(tokens: list[str], new_tokens: list[str]) -> list[str]:
+    merged = {t.split("=", 1)[0]: t for t in tokens}
+    for t in new_tokens:
+        merged[t.split("=", 1)[0]] = t
+    return list(merged.values())
+
+
+def has_adv_out(prefix: list[str], extinf: str, adv: list[str]) -> bool:
+    if any(tok.upper().startswith("ADV-OUT=") for tok in adv):
+        return True
+    if ADV_OUT_RE.search(extinf):
+        return True
+    return any(ADV_OUT_RE.search(p) for p in prefix)
+
+
+def is_ad_entry(prefix: list[str], extinf: str, adv: list[str], seg_url: str) -> bool:
+    low_url = seg_url.lower()
+    if "crea" in low_url or "_era.ts" in low_url:
+        return True
+    if any(tok.upper().startswith(("ADV-IN=", "ADV-TYPE=ADV", "ADV-OUT=")) for tok in adv):
+        return True
+    return any("ADV-" in p.upper() for p in prefix)
+
+
 def extract_tail_adv_records(
     ercdn_manifest: str,
     name: str,
@@ -217,7 +279,7 @@ def extract_tail_adv_records(
 
     tail: list[tuple[list[str], str, str]] = []
     for prefix, extinf, seg_url in reversed(records):
-        has_adv = ("ADV" in extinf) or any("ADV" in p for p in prefix)
+        has_adv = ("ADV-" in extinf.upper()) or any("ADV-" in p.upper() for p in prefix)
         if has_adv:
             tail.append((prefix, extinf, seg_url))
         elif tail:
@@ -278,8 +340,20 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
     if len(entries) <= max_segments:
         return out_lines
 
-    dropped_entries = entries[:-max_segments]
-    kept_entries = entries[-max_segments:]
+    cutoff = len(entries) - max_segments
+    # Kesim noktası ADV-IN içeriyorsa ve ADV-OUT henüz geçmediyse geriye çek
+    while cutoff > 0:
+        ext = str(entries[cutoff]["extinf"])
+        if "ADV-IN=" in ext and "ADV-OUT=" not in ext:
+            cutoff -= 1
+        else:
+            break
+
+    if cutoff <= 0:
+        return out_lines
+
+    dropped_entries = entries[:cutoff]
+    kept_entries = entries[cutoff:]
 
     dropped_disc = 0
     for ent in dropped_entries:
@@ -327,15 +401,16 @@ def splice_variant_with_ercdn(
     adv_records = extract_tail_adv_records(ercdn_m3u8, name=name) if ercdn_m3u8 else []
 
     header: list[str] = []
-    items: list[tuple[list[str], str, str]] = []
+    items: list[tuple[list[str], Decimal, str, list[str], str, str]] = []
     pending_prefix: list[str] = []
-    current_extinf: str | None = None
+    current_extinf: tuple[Decimal, str, list[str], str] | None = None
     seen_segment = False
 
     for ln in src_lines:
         if ln.startswith("#EXTINF:"):
             seen_segment = True
-            current_extinf = ln
+            dur, desc, adv = parse_extinf(ln)
+            current_extinf = (dur, desc, adv, ln)
             continue
         if ln.startswith("#"):
             if not seen_segment:
@@ -345,7 +420,8 @@ def splice_variant_with_ercdn(
             continue
         if current_extinf is not None:
             full_url = urljoin(MASTER_URL, ln)
-            items.append((list(pending_prefix), current_extinf, full_url))
+            dur, desc, adv, raw_extinf = current_extinf
+            items.append((list(pending_prefix), dur, desc, adv, raw_extinf, full_url))
             pending_prefix = []
             current_extinf = None
 
@@ -354,11 +430,17 @@ def splice_variant_with_ercdn(
     adv_idx = 0
     used_inner_disc = 0
     entry_disc_kept = False
+    last_adv_url: str | None = None
+    last_adv_out_idx: int | None = None
 
-    for prefix, extinf, seg_url in items:
-        is_crea = "crea" in seg_url
+    for prefix, dur, desc, adv, raw_extinf, seg_url in items:
+        is_ad = is_ad_entry(prefix, raw_extinf, adv, seg_url)
+        src_has_adv_out = has_adv_out(prefix, raw_extinf, adv)
 
-        if is_crea:
+        if is_ad:
+            if in_crea and seg_url == last_adv_url and not src_has_adv_out:
+                continue
+
             if not in_crea:
                 in_crea = True
                 adv_idx = 0
@@ -369,51 +451,87 @@ def splice_variant_with_ercdn(
                 adv_prefix, adv_extinf, adv_url = adv_records[adv_idx]
                 adv_idx += 1
 
-                for p in prefix:
-                    if p == "#EXT-X-DISCONTINUITY":
-                        if not entry_disc_kept:
-                            entry_disc_kept = True
-                            if p not in out[-2:]:
-                                out.append(p)
-                        elif max_discontinuity_segments <= 0 or used_inner_disc < max_discontinuity_segments:
-                            used_inner_disc += 1
-                            if p not in out[-2:]:
-                                out.append(p)
-                    elif p not in out[-2:]:
-                        out.append(p)
+                for tag_list in (prefix, adv_prefix):
+                    for tag in tag_list:
+                        if tag == "#EXT-X-DISCONTINUITY":
+                            if not entry_disc_kept:
+                                entry_disc_kept = True
+                                if tag not in out[-2:]:
+                                    out.append(tag)
+                            elif max_discontinuity_segments <= 0 or used_inner_disc < max_discontinuity_segments:
+                                used_inner_disc += 1
+                                if tag not in out[-2:]:
+                                    out.append(tag)
+                        elif tag not in out[-2:]:
+                            out.append(tag)
 
-                for ap in adv_prefix:
-                    if ap == "#EXT-X-DISCONTINUITY":
-                        if not entry_disc_kept:
-                            entry_disc_kept = True
-                            if ap not in out[-2:]:
-                                out.append(ap)
-                        elif max_discontinuity_segments <= 0 or used_inner_disc < max_discontinuity_segments:
-                            used_inner_disc += 1
-                            if ap not in out[-2:]:
-                                out.append(ap)
-                    elif ap not in out[-2:]:
-                        out.append(ap)
-
-                out.append(adv_extinf)
+                a_dur, a_desc, a_adv = parse_extinf(adv_extinf)
+                if adv_idx == 1:
+                    a_adv = upsert_adv(a_adv, ["ADV-IN=0", "ADV-TYPE=ADV"])
+                out.append(format_extinf(a_dur, a_desc, a_adv))
+                last_adv_out_idx = len(out) - 1
                 out.append(adv_url)
+                last_adv_url = adv_url
+
+                # crea bitişini doğrudan ADV-OUT üzerinden anla
+                if has_adv_out(adv_prefix, adv_extinf, a_adv) or src_has_adv_out:
+                    in_crea = False
+                    adv_idx = 0
+                    used_inner_disc = 0
+                    entry_disc_kept = False
+                    last_adv_url = None
+                    last_adv_out_idx = None
+                    out.append("#EXT-X-DISCONTINUITY")
             else:
-                # Kuyruktaki ADV satırları bittiyse fazladan segment eklemeden crea bloğunu atla
-                continue
+                out.extend(prefix)
+                adv_tokens = upsert_adv(adv, ["ADV-IN=0", "ADV-TYPE=ADV"]) if adv_idx == 0 else adv
+                out.append(format_extinf(dur, desc, adv_tokens))
+                last_adv_out_idx = len(out) - 1
+                out.append(seg_url)
+                last_adv_url = seg_url
+                adv_idx += 1
+
+                if src_has_adv_out:
+                    in_crea = False
+                    adv_idx = 0
+                    used_inner_disc = 0
+                    entry_disc_kept = False
+                    last_adv_url = None
+                    last_adv_out_idx = None
+                    out.append("#EXT-X-DISCONTINUITY")
             continue
 
-        # crea bittiği an normal daioncdn içeriğine dön
-        if in_crea:
+        # Normal daioncdn segmentine gelindi: açık kalmış ADV bloğu varsa ADV-OUT ile kapat
+        if in_crea and last_adv_out_idx is not None:
+            p_dur, p_desc, p_adv = parse_extinf(out[last_adv_out_idx])
+            _, rem_ms = remainder_from_normal_dur(dur)
+            out_ms = rem_ms if dur < SLOT_SECONDS and rem_ms > 0 else dur_to_ms(p_dur)
+            out[last_adv_out_idx] = format_extinf(
+                p_dur,
+                p_desc,
+                upsert_adv(p_adv, [f"ADV-OUT={out_ms}"]),
+            )
             in_crea = False
             adv_idx = 0
             used_inner_disc = 0
             entry_disc_kept = False
+            last_adv_url = None
+            last_adv_out_idx = None
             if "#EXT-X-DISCONTINUITY" not in prefix:
                 out.append("#EXT-X-DISCONTINUITY")
 
         out.extend(prefix)
-        out.append(extinf)
+        out.append(format_extinf(dur, desc, adv))
         out.append(seg_url)
+
+    # Manifest sonu hâlâ ADV-OUT görmeden bittiyse çıkış etiketini kapat
+    if in_crea and last_adv_out_idx is not None:
+        p_dur, p_desc, p_adv = parse_extinf(out[last_adv_out_idx])
+        out[last_adv_out_idx] = format_extinf(
+            p_dur,
+            p_desc,
+            upsert_adv(p_adv, [f"ADV-OUT={dur_to_ms(p_dur)}"]),
+        )
 
     max_dur = 10
     for ln in out:
