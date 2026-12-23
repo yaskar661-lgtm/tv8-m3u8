@@ -1,32 +1,45 @@
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_HALF_UP
+from collections import OrderedDict
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 import math
 import re
 import threading
 import time
-from urllib.parse import urljoin
-from flask import Flask, Response, abort, request
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+from flask import Flask, Response, abort, jsonify, redirect, request
 import requests
 
 app = Flask(__name__)
 
+# --- Kaynak ve zamanlama sabitleri ---
 MASTER_URL = (
     "https://tv8.daioncdn.net/tv8/tv8.m3u8"
     "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
 )
 ERCDN_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof"
+DEFAULT_ERA_URL = (
+    "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8/tv8_1080p-1798034400000_era.ts"
+)
 
 # 0 = kırpma kapalı; pozitif değer = sondan N segment tutar
 MAX_SEGMENTS = 0
-# 0 = sınırsız; pozitif değer = crea başlangıcı dışındaki iç DISCONTINUITY sınırı
+# 0 = sınırsız; pozitif değer = reklam başlangıcı dışındaki iç DISCONTINUITY sınırı
 MAX_DISCONTINUITY_SEGMENTS = 0
 
 MASTER_TTL_SEC = 10.0
 VARIANT_TTL_SEC = 1.5
 ERCDN_CACHE_TTL_SEC = 1.5
-HTTP_TIMEOUT = (2.5, 4.0)
+ERCDN_STALE_MAX_SEC = 300.0
+ERCDN_PREWARM_INTERVAL_SEC = 4.0
+ERCDN_PREWARM_IDLE_STOP_SEC = 180.0
+NEG_COOLDOWN_SEC = 5.0
 SLOT_SECONDS = Decimal("10")
+ERA_QUANT_MS = 1000
+MAX_SEQ_MAP = 1024
+HTTP_TIMEOUT = (2.0, 5.0)
+EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -40,7 +53,7 @@ MASTER_M3U8 = """#EXTM3U
 tv8_1080p.m3u8
 #EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=950000,BANDWIDTH=1050000,NAME=720p,RESOLUTION=1280x720
 tv8_720p.m3u8
-#EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=700000,BANDWIDTH=854x480,NAME=480p,RESOLUTION=854x480
+#EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=700000,BANDWIDTH=850000,NAME=480p,RESOLUTION=854x480
 tv8_480p.m3u8
 #EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH=500000,BANDWIDTH=550000,NAME=360p,RESOLUTION=640x360
 tv8_360p.m3u8
@@ -54,21 +67,48 @@ QUALITY_MAP = {
 }
 
 EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)(?:,(.*))?$")
-ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+")
+ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+", re.IGNORECASE)
 ADV_OUT_RE = re.compile(r"ADV-OUT=(\d+)", re.IGNORECASE)
 MEDIA_SEQ_RE = re.compile(r"#EXT-X-MEDIA-SEQUENCE:(\d+)")
 DISC_SEQ_RE = re.compile(r"#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)")
 TARGET_DUR_RE = re.compile(r"^#EXT-X-TARGETDURATION:(\d+)")
+DISCONT_RE = re.compile(r"^#EXT-X-DISCONTINUITY$")
+DISCONT_SEQ_RE = re.compile(r"^(#EXT-X-DISCONTINUITY-SEQUENCE:)(\d+)$")
+PDT_LINE_RE = re.compile(r"^#EXT-X-PROGRAM-DATE-TIME:(.+)$")
 SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
+SAFE_CHANNEL_RE = re.compile(r"^[a-z0-9_-]+$")
+ERA_TS_RE = re.compile(r"_era\.ts(?:\?.*)?$", re.IGNORECASE)
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
 STATE_LOCK = threading.Lock()
+IN_FLIGHT: set[str] = set()
+NEG_CACHE: dict[str, float] = {}
 MASTER_CACHE: dict[str, object] = {"expires": 0.0, "text": None, "variants": {}}
-VARIANT_CACHE: dict[str, tuple[float, str]] = {}
+VARIANT_CACHE: dict[str, tuple[float, float, str]] = {}
 VARIANT_LAST_GOOD_URL: dict[str, str] = {}
-ERCDN_CACHE: dict[str, tuple[float, str]] = {}
+ERCDN_CACHE: dict[str, tuple[float, float, str]] = {}
+SEQ_URL_MAP: OrderedDict[tuple[str, int], str] = OrderedDict()
+
+ACTIVE_ERCDN_TARGETS: dict[tuple[str, str], float] = {}
+PREWARM_STARTED = False
+
+
+def sanitize_channel(raw: str | None) -> str:
+    val = (raw or "tv8").strip().strip("/").lower()
+    if not val or not SAFE_CHANNEL_RE.match(val):
+        return "tv8"
+    return val
+
+
+def normalize_url(line: str, base_url: str) -> str:
+    cleaned = line.strip()
+    if SCHEME_RE.match(cleaned):
+        full = cleaned
+    else:
+        full = urljoin(base_url.rstrip("/") + "/", cleaned.lstrip("/"))
+    return full[:-1] if full.endswith("?") else full
 
 
 def fetch_text(url: str) -> str:
@@ -78,13 +118,18 @@ def fetch_text(url: str) -> str:
 
 
 def resolve_ercdn_base(name: str) -> str:
-    clean_name = name.strip().strip("/") or "tv8"
+    clean_name = sanitize_channel(name)
     return f"{ERCDN_BASE}/{clean_name}/"
 
 
-def normalize_ercdn_manifest(raw_text: str, name: str) -> str:
-    """Önbelleğe almadan önce http/https içermeyen satırları Türknet base URL ile birleştirir."""
-    base_url = resolve_ercdn_base(name)
+def build_ercdn_manifest_url(name: str, quality: str) -> tuple[str, str]:
+    clean_name = sanitize_channel(name)
+    q = quality if quality in QUALITY_MAP else "720p"
+    base_url = resolve_ercdn_base(clean_name)
+    return base_url, f"{base_url}{clean_name}_{q}.m3u8"
+
+
+def normalize_ercdn_manifest(raw_text: str, base_url: str) -> str:
     out_lines: list[str] = []
     for raw in raw_text.splitlines():
         line = raw.strip()
@@ -92,37 +137,170 @@ def normalize_ercdn_manifest(raw_text: str, name: str) -> str:
             continue
         if line.startswith("#"):
             out_lines.append(line)
-            continue
-        if SCHEME_RE.match(line):
-            out_lines.append(line)
         else:
-            out_lines.append(urljoin(base_url, line.lstrip("/")))
+            out_lines.append(normalize_url(line, base_url))
     return "\n".join(out_lines) + "\n"
 
 
-def fetch_ercdn_manifest_cached(name: str, quality: str = "1080p") -> str:
-    key = f"{name}:{quality}"
+def _get_cached_with_swr(
+    key: str,
+    url: str,
+    ttl_sec: float,
+    stale_max_sec: float,
+    cache_dict: dict[str, tuple[float, float, str]],
+    transform=None,
+) -> str:
     now = time.monotonic()
-
     with STATE_LOCK:
-        cached = ERCDN_CACHE.get(key)
-        if cached and now < cached[0]:
-            return cached[1]
+        neg_until = NEG_CACHE.get(key, 0.0)
+        cached = cache_dict.get(key)
+        stale: str | None = None
+        if cached is not None:
+            expires_at, stored_at, val = cached
+            if now < expires_at:
+                return val
+            if (now - stored_at) <= stale_max_sec:
+                stale = val
+        if now < neg_until and stale is not None:
+            return stale
+        if now < neg_until and stale is None:
+            raise RuntimeError(f"cooldown active for {key}")
+        already_running = key in IN_FLIGHT
+        if not already_running:
+            IN_FLIGHT.add(key)
 
-    base_url = resolve_ercdn_base(name)
-    url = f"{base_url}{name}_{quality}.m3u8"
-    try:
-        raw_text = fetch_text(url)
-    except requests.RequestException:
+    if already_running:
+        if stale is not None:
+            return stale
+        raw = fetch_text(url)
+        val = transform(raw) if transform else raw
+        ts = time.monotonic()
         with STATE_LOCK:
-            if key in ERCDN_CACHE:
-                return ERCDN_CACHE[key][1]
-        raise
+            cache_dict[key] = (ts + ttl_sec, ts, val)
+            NEG_CACHE.pop(key, None)
+        return val
 
-    normalized = normalize_ercdn_manifest(raw_text, name=name)
+    def _refresh() -> None:
+        try:
+            raw = fetch_text(url)
+            val = transform(raw) if transform else raw
+            ts = time.monotonic()
+            with STATE_LOCK:
+                cache_dict[key] = (ts + ttl_sec, ts, val)
+                NEG_CACHE.pop(key, None)
+        except Exception:
+            with STATE_LOCK:
+                NEG_CACHE[key] = time.monotonic() + NEG_COOLDOWN_SEC
+        finally:
+            with STATE_LOCK:
+                IN_FLIGHT.discard(key)
+
+    if stale is not None:
+        threading.Thread(target=_refresh, daemon=True).start()
+        return stale
+
+    try:
+        raw = fetch_text(url)
+        val = transform(raw) if transform else raw
+        ts = time.monotonic()
+        with STATE_LOCK:
+            cache_dict[key] = (ts + ttl_sec, ts, val)
+            NEG_CACHE.pop(key, None)
+        return val
+    except Exception:
+        with STATE_LOCK:
+            NEG_CACHE[key] = time.monotonic() + NEG_COOLDOWN_SEC
+            IN_FLIGHT.discard(key)
+        raise
+    finally:
+        with STATE_LOCK:
+            IN_FLIGHT.discard(key)
+
+
+def _touch_ercdn_target(name: str, quality: str) -> None:
+    clean_name = sanitize_channel(name)
+    q = quality if quality in QUALITY_MAP else "720p"
     with STATE_LOCK:
-        ERCDN_CACHE[key] = (now + ERCDN_CACHE_TTL_SEC, normalized)
-    return normalized
+        ACTIVE_ERCDN_TARGETS[(clean_name, q)] = time.monotonic()
+
+
+def _ercdn_prewarm_loop() -> None:
+    while True:
+        time.sleep(ERCDN_PREWARM_INTERVAL_SEC)
+        now = time.monotonic()
+        with STATE_LOCK:
+            targets = [
+                (name, q)
+                for (name, q), last_seen in list(ACTIVE_ERCDN_TARGETS.items())
+                if (now - last_seen) <= ERCDN_PREWARM_IDLE_STOP_SEC
+            ]
+            for key in list(ACTIVE_ERCDN_TARGETS.keys()):
+                if (now - ACTIVE_ERCDN_TARGETS[key]) > ERCDN_PREWARM_IDLE_STOP_SEC:
+                    del ACTIVE_ERCDN_TARGETS[key]
+
+        for name, q in targets:
+            base_url, url = build_ercdn_manifest_url(name, q)
+            key = f"ercdn:{name}:{q}"
+            with STATE_LOCK:
+                cached = ERCDN_CACHE.get(key)
+                neg_until = NEG_CACHE.get(key, 0.0)
+                if cached is not None and now < cached[0]:
+                    continue
+                if now < neg_until or key in IN_FLIGHT:
+                    continue
+                IN_FLIGHT.add(key)
+            try:
+                raw = fetch_text(url)
+                val = normalize_ercdn_manifest(raw, base_url)
+                ts = time.monotonic()
+                with STATE_LOCK:
+                    ERCDN_CACHE[key] = (ts + ERCDN_CACHE_TTL_SEC, ts, val)
+                    NEG_CACHE.pop(key, None)
+            except Exception:
+                with STATE_LOCK:
+                    NEG_CACHE[key] = time.monotonic() + NEG_COOLDOWN_SEC
+            finally:
+                with STATE_LOCK:
+                    IN_FLIGHT.discard(key)
+
+
+def ensure_ercdn_prewarmer() -> None:
+    global PREWARM_STARTED
+    with STATE_LOCK:
+        if PREWARM_STARTED:
+            return
+        PREWARM_STARTED = True
+        threading.Thread(target=_ercdn_prewarm_loop, daemon=True).start()
+
+
+def fetch_ercdn_manifest_cached(name: str, quality: str = "720p") -> str:
+    clean_name = sanitize_channel(name)
+    q = quality if quality in QUALITY_MAP else "720p"
+    _touch_ercdn_target(clean_name, q)
+    ensure_ercdn_prewarmer()
+
+    base_url, url = build_ercdn_manifest_url(clean_name, q)
+    try:
+        return _get_cached_with_swr(
+            key=f"ercdn:{clean_name}:{q}",
+            url=url,
+            ttl_sec=ERCDN_CACHE_TTL_SEC,
+            stale_max_sec=ERCDN_STALE_MAX_SEC,
+            cache_dict=ERCDN_CACHE,
+            transform=lambda txt: normalize_ercdn_manifest(txt, base_url),
+        )
+    except Exception:
+        if q != "1080p":
+            fb_base, fb_url = build_ercdn_manifest_url(clean_name, "1080p")
+            return _get_cached_with_swr(
+                key=f"ercdn:{clean_name}:1080p",
+                url=fb_url,
+                ttl_sec=ERCDN_CACHE_TTL_SEC,
+                stale_max_sec=ERCDN_STALE_MAX_SEC,
+                cache_dict=ERCDN_CACHE,
+                transform=lambda txt: normalize_ercdn_manifest(txt, fb_base),
+            )
+        raise
 
 
 def get_master_and_variants() -> tuple[str, dict[str, str]]:
@@ -144,15 +322,16 @@ def get_master_and_variants() -> tuple[str, dict[str, str]]:
     lines = [line.strip() for line in master_text.splitlines() if line.strip()]
     variants: dict[str, str] = {}
     fallback_url: str | None = None
+    master_base = MASTER_URL.rsplit("/", 1)[0] + "/"
 
     for quality, (res, name) in QUALITY_MAP.items():
         matched: str | None = None
         for i, line in enumerate(lines):
             if line.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
-                candidate = urljoin(MASTER_URL, lines[i + 1])
+                candidate = normalize_url(lines[i + 1], master_base)
                 if fallback_url is None:
                     fallback_url = candidate
-                if res in line or f"NAME={name}" in line:
+                if f"RESOLUTION={res}" in line or f"NAME={name}" in line:
                     matched = candidate
                     break
         if matched is None and fallback_url is not None:
@@ -163,35 +342,32 @@ def get_master_and_variants() -> tuple[str, dict[str, str]]:
     with STATE_LOCK:
         MASTER_CACHE["text"] = master_text
         MASTER_CACHE["variants"] = dict(variants)
-        MASTER_CACHE["expires"] = now + MASTER_TTL_SEC
+        MASTER_CACHE["expires"] = time.monotonic() + MASTER_TTL_SEC
         for q, u in variants.items():
             VARIANT_LAST_GOOD_URL[q] = u
 
     return master_text, variants
 
 
-def get_variant_playlist_cached(quality: str) -> str:
-    now = time.monotonic()
+def get_variant_playlist_cached(quality: str) -> tuple[str, str]:
     with STATE_LOCK:
-        cached = VARIANT_CACHE.get(quality)
-        if cached and now < cached[0]:
-            return cached[1]
+        last_url = VARIANT_LAST_GOOD_URL.get(quality)
 
-    try:
-        _, variants = get_master_and_variants()
-        variant_url = variants.get(quality) or VARIANT_LAST_GOOD_URL.get(quality)
-        if not variant_url:
-            raise ValueError("Varyant playlist bulunamadı.")
-        content = fetch_text(variant_url)
-    except requests.RequestException:
-        with STATE_LOCK:
-            if quality in VARIANT_CACHE:
-                return VARIANT_CACHE[quality][1]
-        raise
+    _, variants = get_master_and_variants()
+    variant_url = variants.get(quality) or last_url
+    if not variant_url:
+        raise ValueError("Varyant playlist bulunamadı.")
 
+    content = _get_cached_with_swr(
+        key=f"var:{quality}",
+        url=variant_url,
+        ttl_sec=VARIANT_TTL_SEC,
+        stale_max_sec=ERCDN_STALE_MAX_SEC,
+        cache_dict=VARIANT_CACHE,
+    )
     with STATE_LOCK:
-        VARIANT_CACHE[quality] = (now + VARIANT_TTL_SEC, content)
-    return content
+        VARIANT_LAST_GOOD_URL[quality] = variant_url
+    return content, variant_url
 
 
 def to_decimal_dur(raw: str | Decimal | float) -> Decimal:
@@ -202,10 +378,55 @@ def dur_to_ms(dur: Decimal) -> int:
     return int((dur * Decimal("1000")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+def adv_out_ms_to_sec(extinf_line: str) -> Decimal | None:
+    m = ADV_OUT_RE.search(extinf_line)
+    if not m:
+        return None
+    return Decimal(m.group(1)) / Decimal(1000)
+
+
 def remainder_from_normal_dur(normal_dur: Decimal) -> tuple[Decimal, int]:
     clamped = max(Decimal("0"), min(SLOT_SECONDS, normal_dur))
     rem_sec = (SLOT_SECONDS - clamped).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
     return rem_sec, dur_to_ms(rem_sec)
+
+
+def dt_to_decimal_sec(dt: datetime) -> Decimal:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    delta = dt - EPOCH_ZERO
+    return (
+        Decimal(delta.days) * Decimal(86400)
+        + Decimal(delta.seconds)
+        + (Decimal(delta.microseconds) / Decimal(1_000_000))
+    )
+
+
+def parse_pdt_decimal_sec(val: str) -> Decimal | None:
+    try:
+        dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+        return dt_to_decimal_sec(dt)
+    except ValueError:
+        return None
+
+
+def decimal_sec_to_epoch_ms(sec: Decimal, quantum_ms: int = ERA_QUANT_MS, rounding=ROUND_DOWN) -> int:
+    exact_ms = sec * Decimal(1000)
+    if quantum_ms <= 1:
+        return int(exact_ms.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    q = Decimal(quantum_ms)
+    slots = (exact_ms / q).quantize(Decimal("1"), rounding=rounding)
+    return int(slots * q)
+
+
+def format_decimal_pdt(sec: Decimal) -> str:
+    total_ms = (sec * Decimal(1000)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    ms_int = int(total_ms)
+    epoch_sec, rem_ms = divmod(ms_int, 1000)
+    dt = datetime.fromtimestamp(epoch_sec, tz=timezone.utc)
+    return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{rem_ms:03d}Z"
 
 
 def parse_extinf(line: str) -> tuple[Decimal, str, list[str]]:
@@ -224,14 +445,16 @@ def parse_extinf(line: str) -> tuple[Decimal, str, list[str]]:
 
 
 def format_extinf(dur: Decimal, desc: str, adv: list[str]) -> str:
-    parts = [desc] + [t for t in adv if t not in desc]
+    parts = [desc] + [t for t in adv if t and t not in desc]
     return f"#EXTINF:{dur:.6f}, {','.join(parts)}"
 
 
 def upsert_adv(tokens: list[str], new_tokens: list[str]) -> list[str]:
-    merged = {t.split("=", 1)[0]: t for t in tokens}
+    merged: dict[str, str] = {}
+    for t in tokens:
+        merged[t.split("=", 1)[0].upper()] = t
     for t in new_tokens:
-        merged[t.split("=", 1)[0]] = t
+        merged[t.split("=", 1)[0].upper()] = t
     return list(merged.values())
 
 
@@ -243,50 +466,182 @@ def has_adv_out(prefix: list[str], extinf: str, adv: list[str]) -> bool:
     return any(ADV_OUT_RE.search(p) for p in prefix)
 
 
+def is_crea_url(url: str) -> bool:
+    return "crea" in url.lower()
+
+
+def is_era_url(url: str) -> bool:
+    return bool(ERA_TS_RE.search(url))
+
+
 def is_ad_entry(prefix: list[str], extinf: str, adv: list[str], seg_url: str) -> bool:
-    low_url = seg_url.lower()
-    if "crea" in low_url or "_era.ts" in low_url:
+    if is_crea_url(seg_url) or is_era_url(seg_url):
         return True
     if any(tok.upper().startswith(("ADV-IN=", "ADV-TYPE=ADV", "ADV-OUT=")) for tok in adv):
         return True
     return any("ADV-" in p.upper() for p in prefix)
 
 
-def extract_tail_adv_records(
-    ercdn_manifest: str,
-    name: str,
-) -> list[tuple[list[str], str, str]]:
-    """ercdn manifestinin son satırlarından ADV içeren kayıtları sırayla döndürür."""
-    base_url = resolve_ercdn_base(name)
-    lines = [ln.strip() for ln in ercdn_manifest.splitlines() if ln.strip()]
-    records: list[tuple[list[str], str, str]] = []
+def tag_era_query_only(url: str, sec: Decimal, slot_idx: int) -> str:
+    slot_epoch_ms = decimal_sec_to_epoch_ms(sec, quantum_ms=ERA_QUANT_MS, rounding=ROUND_DOWN)
+    parts = urlsplit(url)
+    query_pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=False) if k != "ts"]
+    query_pairs.append(("ts", f"{slot_epoch_ms}_{slot_idx}"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_pairs), parts.fragment))
 
-    pending_prefix: list[str] = []
+
+def extract_era_urls(ercdn_manifest: str | None, name: str, quality: str) -> list[str]:
+    clean_name = sanitize_channel(name)
+    base_url = resolve_ercdn_base(clean_name)
+    urls: list[str] = []
+
+    if ercdn_manifest:
+        for raw in ercdn_manifest.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            full_url = normalize_url(line, base_url)
+            if is_era_url(full_url) and full_url not in urls:
+                urls.append(full_url)
+
+    if not urls:
+        urls.append(DEFAULT_ERA_URL)
+
+    return urls
+
+
+def dedupe_consecutive_pdt(lines: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    last_pdt: str | None = None
+    for line in lines:
+        if line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+            if line == last_pdt:
+                continue
+            last_pdt = line
+        elif line.startswith("#EXTINF:"):
+            last_pdt = None
+        cleaned.append(line)
+    return cleaned
+
+
+def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
+    items: list[dict[str, object]] = []
+    header: list[str] = []
+    pending_tags: list[str] = []
+    pending_pdt: str | None = None
     current_extinf: str | None = None
+    current_dur = SLOT_SECONDS
+    seen_seg = False
 
     for ln in lines:
-        if ln.startswith("#EXTINF:"):
-            current_extinf = ln
+        s = ln.strip()
+        if not s:
             continue
-        if ln.startswith("#"):
-            pending_prefix.append(ln)
+        m_pdt = PDT_LINE_RE.match(s)
+        if m_pdt:
+            pending_pdt = m_pdt.group(1).strip()
+            if not seen_seg:
+                header.append(s)
+            continue
+        m_ext = EXTINF_RE.match(s)
+        if m_ext:
+            seen_seg = True
+            current_extinf = s
+            current_dur = to_decimal_dur(m_ext.group(1))
+            continue
+        if s.startswith("#"):
+            if not seen_seg:
+                header.append(s)
+            else:
+                pending_tags.append(s)
             continue
         if current_extinf is not None:
-            seg_url = ln if SCHEME_RE.match(ln) else urljoin(base_url, ln.lstrip("/"))
-            records.append((list(pending_prefix), current_extinf, seg_url))
-            pending_prefix = []
+            items.append({
+                "tags": list(pending_tags),
+                "pdt": pending_pdt,
+                "extinf": current_extinf,
+                "dur": current_dur,
+                "url": s,
+                "is_ad": is_crea_url(s) or is_era_url(s),
+                "has_adv_in": "ADV-IN=" in current_extinf.upper(),
+                "has_adv_out": "ADV-OUT=" in current_extinf.upper(),
+            })
+            pending_tags = []
+            pending_pdt = None
             current_extinf = None
 
-    tail: list[tuple[list[str], str, str]] = []
-    for prefix, extinf, seg_url in reversed(records):
-        has_adv = ("ADV-" in extinf.upper()) or any("ADV-" in p.upper() for p in prefix)
-        if has_adv:
-            tail.append((prefix, extinf, seg_url))
-        elif tail:
-            break
+    removed_disc = 0
+    in_ad_block = False
+    out_items: list[dict[str, object]] = []
 
-    tail.reverse()
-    return tail
+    for item in items:
+        tags: list[str] = list(item["tags"])  # type: ignore[arg-type]
+        is_ad = bool(item["is_ad"])
+        has_adv_in = bool(item["has_adv_in"])
+        has_adv_out = bool(item["has_adv_out"])
+
+        if has_adv_in or (is_ad and not in_ad_block):
+            in_ad_block = True
+        elif in_ad_block and is_ad:
+            kept: list[str] = []
+            for t in tags:
+                if DISCONT_RE.match(t):
+                    removed_disc += 1
+                else:
+                    kept.append(t)
+            tags = kept
+
+        item["tags"] = tags
+        out_items.append(item)
+
+        if has_adv_out or not is_ad:
+            in_ad_block = False
+
+    updated_header: list[str] = []
+    for h in header:
+        m_ds = DISCONT_SEQ_RE.match(h)
+        if m_ds:
+            old_val = int(m_ds.group(2))
+            updated_header.append(f"{m_ds.group(1)}{max(0, old_val - removed_disc)}")
+        else:
+            updated_header.append(h)
+
+    cur_sec: Decimal | None = None
+    rendered: list[str] = list(updated_header)
+
+    for idx, item in enumerate(out_items):
+        pdt_raw = item["pdt"]
+        dur = to_decimal_dur(item["dur"])  # type: ignore[arg-type]
+        if isinstance(pdt_raw, str):
+            parsed = parse_pdt_decimal_sec(pdt_raw)
+            if parsed is not None:
+                cur_sec = parsed
+
+        for t in item["tags"]:  # type: ignore[arg-type]
+            rendered.append(t)
+
+        effective_sec = cur_sec if cur_sec is not None else Decimal(str(time.time()))
+        rendered.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_decimal_pdt(effective_sec)}")
+
+        ext_line = str(item["extinf"])
+        url = str(item["url"])
+
+        if "ADV-IN=" in ext_line.upper() and "ADV-OUT=" in ext_line.upper():
+            has_next_ad = (idx + 1 < len(out_items)) and bool(out_items[idx + 1]["is_ad"])
+            if has_next_ad:
+                ext_line = re.sub(r",?ADV-OUT=\d+", "", ext_line, flags=re.IGNORECASE)
+
+        if is_era_url(url):
+            url = tag_era_query_only(url, effective_sec, idx)
+        elif url.endswith("?"):
+            url = url[:-1]
+
+        cur_sec = effective_sec + dur
+
+        rendered.append(ext_line)
+        rendered.append(url)
+
+    return dedupe_consecutive_pdt(rendered)
 
 
 def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
@@ -341,7 +696,6 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
         return out_lines
 
     cutoff = len(entries) - max_segments
-    # Kesim noktası ADV-IN içeriyorsa ve ADV-OUT henüz geçmediyse geriye çek
     while cutoff > 0:
         ext = str(entries[cutoff]["extinf"])
         if "ADV-IN=" in ext and "ADV-OUT=" not in ext:
@@ -390,15 +744,29 @@ def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
     return rebuilt
 
 
+def register_seq_urls(quality: str, urls: list[str]) -> None:
+    with STATE_LOCK:
+        for seq, url in enumerate(urls, start=1):
+            key = (quality, seq)
+            SEQ_URL_MAP[key] = url
+            SEQ_URL_MAP.move_to_end(key)
+        while len(SEQ_URL_MAP) > MAX_SEQ_MAP:
+            SEQ_URL_MAP.popitem(last=False)
+
+
 def splice_variant_with_ercdn(
+    quality: str,
     source_m3u8: str,
+    source_base_url: str,
     name: str,
     ercdn_m3u8: str | None = None,
     max_segments: int = MAX_SEGMENTS,
     max_discontinuity_segments: int = MAX_DISCONTINUITY_SEGMENTS,
+    use_302_routes: bool = False,
 ) -> str:
+    clean_name = sanitize_channel(name)
     src_lines = [ln.strip() for ln in source_m3u8.splitlines() if ln.strip()]
-    adv_records = extract_tail_adv_records(ercdn_m3u8, name=name) if ercdn_m3u8 else []
+    era_urls = extract_era_urls(ercdn_m3u8, name=clean_name, quality=quality)
 
     header: list[str] = []
     items: list[tuple[list[str], Decimal, str, list[str], str, str]] = []
@@ -419,7 +787,7 @@ def splice_variant_with_ercdn(
                 pending_prefix.append(ln)
             continue
         if current_extinf is not None:
-            full_url = urljoin(MASTER_URL, ln)
+            full_url = normalize_url(ln, source_base_url)
             dur, desc, adv, raw_extinf = current_extinf
             items.append((list(pending_prefix), dur, desc, adv, raw_extinf, full_url))
             pending_prefix = []
@@ -430,78 +798,55 @@ def splice_variant_with_ercdn(
     adv_idx = 0
     used_inner_disc = 0
     entry_disc_kept = False
-    last_adv_url: str | None = None
     last_adv_out_idx: int | None = None
+
+    def _reset_crea() -> None:
+        nonlocal in_crea, adv_idx, used_inner_disc, entry_disc_kept, last_adv_out_idx
+        in_crea = False
+        adv_idx = 0
+        used_inner_disc = 0
+        entry_disc_kept = False
+        last_adv_out_idx = None
 
     for prefix, dur, desc, adv, raw_extinf, seg_url in items:
         is_ad = is_ad_entry(prefix, raw_extinf, adv, seg_url)
         src_has_adv_out = has_adv_out(prefix, raw_extinf, adv)
 
         if is_ad:
-            if in_crea and seg_url == last_adv_url and not src_has_adv_out:
-                continue
-
             if not in_crea:
                 in_crea = True
                 adv_idx = 0
                 used_inner_disc = 0
                 entry_disc_kept = False
 
-            if adv_records and adv_idx < len(adv_records):
-                adv_prefix, adv_extinf, adv_url = adv_records[adv_idx]
-                adv_idx += 1
+            era_url = era_urls[adv_idx % len(era_urls)] if is_crea_url(seg_url) else seg_url
+            adv_tokens = list(adv)
+            if adv_idx == 0:
+                adv_tokens = upsert_adv(adv_tokens, ["ADV-IN=0", "ADV-TYPE=ADV"])
+            adv_idx += 1
 
-                for tag_list in (prefix, adv_prefix):
-                    for tag in tag_list:
-                        if tag == "#EXT-X-DISCONTINUITY":
-                            if not entry_disc_kept:
-                                entry_disc_kept = True
-                                if tag not in out[-2:]:
-                                    out.append(tag)
-                            elif max_discontinuity_segments <= 0 or used_inner_disc < max_discontinuity_segments:
-                                used_inner_disc += 1
-                                if tag not in out[-2:]:
-                                    out.append(tag)
-                        elif tag not in out[-2:]:
+            for tag in prefix:
+                if tag == "#EXT-X-DISCONTINUITY":
+                    if not entry_disc_kept:
+                        entry_disc_kept = True
+                        if tag not in out[-2:]:
                             out.append(tag)
+                    elif max_discontinuity_segments <= 0 or used_inner_disc < max_discontinuity_segments:
+                        used_inner_disc += 1
+                        if tag not in out[-2:]:
+                            out.append(tag)
+                elif tag not in out[-2:]:
+                    out.append(tag)
 
-                a_dur, a_desc, a_adv = parse_extinf(adv_extinf)
-                if adv_idx == 1:
-                    a_adv = upsert_adv(a_adv, ["ADV-IN=0", "ADV-TYPE=ADV"])
-                out.append(format_extinf(a_dur, a_desc, a_adv))
-                last_adv_out_idx = len(out) - 1
-                out.append(adv_url)
-                last_adv_url = adv_url
+            out.append(format_extinf(dur, desc, adv_tokens))
+            last_adv_out_idx = len(out) - 1
+            out.append(era_url)
 
-                # crea bitişini doğrudan ADV-OUT üzerinden anla
-                if has_adv_out(adv_prefix, adv_extinf, a_adv) or src_has_adv_out:
-                    in_crea = False
-                    adv_idx = 0
-                    used_inner_disc = 0
-                    entry_disc_kept = False
-                    last_adv_url = None
-                    last_adv_out_idx = None
-                    out.append("#EXT-X-DISCONTINUITY")
-            else:
-                out.extend(prefix)
-                adv_tokens = upsert_adv(adv, ["ADV-IN=0", "ADV-TYPE=ADV"]) if adv_idx == 0 else adv
-                out.append(format_extinf(dur, desc, adv_tokens))
-                last_adv_out_idx = len(out) - 1
-                out.append(seg_url)
-                last_adv_url = seg_url
-                adv_idx += 1
-
-                if src_has_adv_out:
-                    in_crea = False
-                    adv_idx = 0
-                    used_inner_disc = 0
-                    entry_disc_kept = False
-                    last_adv_url = None
-                    last_adv_out_idx = None
-                    out.append("#EXT-X-DISCONTINUITY")
+            if src_has_adv_out:
+                _reset_crea()
+                out.append("#EXT-X-DISCONTINUITY")
             continue
 
-        # Normal daioncdn segmentine gelindi: açık kalmış ADV bloğu varsa ADV-OUT ile kapat
         if in_crea and last_adv_out_idx is not None:
             p_dur, p_desc, p_adv = parse_extinf(out[last_adv_out_idx])
             _, rem_ms = remainder_from_normal_dur(dur)
@@ -511,12 +856,7 @@ def splice_variant_with_ercdn(
                 p_desc,
                 upsert_adv(p_adv, [f"ADV-OUT={out_ms}"]),
             )
-            in_crea = False
-            adv_idx = 0
-            used_inner_disc = 0
-            entry_disc_kept = False
-            last_adv_url = None
-            last_adv_out_idx = None
+            _reset_crea()
             if "#EXT-X-DISCONTINUITY" not in prefix:
                 out.append("#EXT-X-DISCONTINUITY")
 
@@ -524,7 +864,6 @@ def splice_variant_with_ercdn(
         out.append(format_extinf(dur, desc, adv))
         out.append(seg_url)
 
-    # Manifest sonu hâlâ ADV-OUT görmeden bittiyse çıkış etiketini kapat
     if in_crea and last_adv_out_idx is not None:
         p_dur, p_desc, p_adv = parse_extinf(out[last_adv_out_idx])
         out[last_adv_out_idx] = format_extinf(
@@ -532,6 +871,8 @@ def splice_variant_with_ercdn(
             p_desc,
             upsert_adv(p_adv, [f"ADV-OUT={dur_to_ms(p_dur)}"]),
         )
+
+    out = clean_ad_discontinuities_and_pdt(out)
 
     max_dur = 10
     for ln in out:
@@ -545,7 +886,37 @@ def splice_variant_with_ercdn(
             out[i] = f"#EXT-X-TARGETDURATION:{max(int(m.group(1)), max_dur)}"
 
     out = trim_leading_segments(out, max_segments)
+
+    if use_302_routes:
+        urls: list[str] = []
+        rewritten: list[str] = []
+        for ln in out:
+            if not ln.startswith("#"):
+                seq = len(urls) + 1
+                urls.append(ln)
+                rewritten.append(f"/tv8_{quality}_{seq}.ts?u={quote(ln, safe='')}")
+            else:
+                rewritten.append(ln)
+        register_seq_urls(quality, urls)
+        out = rewritten
+
     return "\n".join(out) + "\n"
+
+
+@app.route("/health")
+def health():
+    now = time.monotonic()
+    with STATE_LOCK:
+        return jsonify(
+            status="ok",
+            master_ttl_left=round(max(0.0, float(MASTER_CACHE["expires"]) - now), 2),  # type: ignore[arg-type]
+            variants_cached=sorted(VARIANT_CACHE.keys()),
+            ercdn_cached=sorted(ERCDN_CACHE.keys()),
+            active_ercdn_targets=[f"{k[0]}:{k[1]}" for k in ACTIVE_ERCDN_TARGETS.keys()],
+            in_flight=sorted(IN_FLIGHT),
+            active_cooldowns={k: round(exp - now, 2) for k, exp in NEG_CACHE.items() if exp > now},
+            seq_map_size=len(SEQ_URL_MAP),
+        )
 
 
 @app.route("/master.m3u8")
@@ -553,7 +924,7 @@ def master():
     return Response(MASTER_M3U8, mimetype="application/vnd.apple.mpegurl")
 
 
-@app.route("/tv8_<quality>.m3u8")
+@app.route("/tv8_<quality>.m3u8", methods=["GET", "POST"])
 def variant(quality: str):
     if quality not in QUALITY_MAP:
         abort(404)
@@ -564,27 +935,68 @@ def variant(quality: str):
     raw_disc = request.args.get("max_discontinuity_segments", "").strip()
     max_disc = int(raw_disc) if raw_disc.isdigit() else MAX_DISCONTINUITY_SEGMENTS
 
-    channel = request.args.get("channel", "tv8").strip().lower() or "tv8"
+    channel = sanitize_channel(request.args.get("channel", "tv8"))
+    use_302 = request.args.get("redirect") == "1"
+    posted = request.get_data(as_text=True).strip() if request.method == "POST" else ""
 
-    try:
-        source_m3u8 = get_variant_playlist_cached(quality)
-    except requests.RequestException as exc:
-        return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
+    if posted:
+        source_m3u8 = posted
+        variant_base_url = f"https://tv8.daioncdn.net/tv8/{quality}/"
+    else:
+        try:
+            source_m3u8, variant_url = get_variant_playlist_cached(quality)
+            variant_base_url = variant_url.rsplit("/", 1)[0] + "/"
+        except Exception:
+            with STATE_LOCK:
+                cached_var = VARIANT_CACHE.get(quality)
+            if cached_var is not None:
+                source_m3u8 = cached_var[2]
+                variant_base_url = f"https://tv8.daioncdn.net/tv8/{quality}/"
+            else:
+                ercdn_base, ercdn_url = build_ercdn_manifest_url(channel, quality)
+                try:
+                    source_m3u8 = fetch_text(ercdn_url)
+                    variant_base_url = ercdn_base
+                except Exception as exc:
+                    return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
 
     ercdn_m3u8: str | None = None
     try:
         ercdn_m3u8 = fetch_ercdn_manifest_cached(channel, quality=quality)
-    except requests.RequestException:
+    except Exception:
         ercdn_m3u8 = None
 
     rendered = splice_variant_with_ercdn(
+        quality=quality,
         source_m3u8=source_m3u8,
+        source_base_url=variant_base_url,
         name=channel,
         ercdn_m3u8=ercdn_m3u8,
         max_segments=max_segments,
         max_discontinuity_segments=max_disc,
+        use_302_routes=use_302,
     )
-    return Response(rendered, mimetype="application/vnd.apple.mpegurl")
+    return Response(
+        rendered,
+        mimetype="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.route("/tv8_<quality>_<int:sequence>.ts")
+def segment_redirect(quality: str, sequence: int):
+    if quality not in QUALITY_MAP:
+        abort(404)
+
+    target = request.args.get("u", "").strip()
+    if not target:
+        with STATE_LOCK:
+            target = SEQ_URL_MAP.get((quality, sequence), "")
+    if not target.startswith(("http://", "https://")):
+        abort(404)
+
+
+    return redirect(target, code=302)
 
 
 if __name__ == "__main__":
