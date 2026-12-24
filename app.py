@@ -23,6 +23,10 @@ DEFAULT_ERA_URL = (
     "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8/tv8_1080p-1798034400000_era.ts"
 )
 
+# True yaparsan _era.ts path'indeki eski epoch'u PDT slotuna göre günceller;
+# origin 404 verirse False bırakıp sadece ts= query'sini hizala.
+REWRITE_ERA_PATH = False
+
 # 0 = kırpma kapalı; pozitif değer = sondan N segment tutar
 MAX_SEGMENTS = 0
 # 0 = sınırsız; pozitif değer = reklam başlangıcı dışındaki iç DISCONTINUITY sınırı
@@ -36,6 +40,7 @@ ERCDN_PREWARM_INTERVAL_SEC = 4.0
 ERCDN_PREWARM_IDLE_STOP_SEC = 180.0
 NEG_COOLDOWN_SEC = 5.0
 SLOT_SECONDS = Decimal("10")
+MAX_PDT_GAP_SEC = Decimal("12")
 ERA_QUANT_MS = 1000
 MAX_SEQ_MAP = 1024
 HTTP_TIMEOUT = (2.0, 5.0)
@@ -78,6 +83,7 @@ PDT_LINE_RE = re.compile(r"^#EXT-X-PROGRAM-DATE-TIME:(.+)$")
 SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 SAFE_CHANNEL_RE = re.compile(r"^[a-z0-9_-]+$")
 ERA_TS_RE = re.compile(r"_era\.ts(?:\?.*)?$", re.IGNORECASE)
+ERA_PATH_EPOCH_RE = re.compile(r"(-\d{10,})(?=_era\.ts$)", re.IGNORECASE)
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
@@ -378,17 +384,9 @@ def dur_to_ms(dur: Decimal) -> int:
     return int((dur * Decimal("1000")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def adv_out_ms_to_sec(extinf_line: str) -> Decimal | None:
-    m = ADV_OUT_RE.search(extinf_line)
-    if not m:
-        return None
-    return Decimal(m.group(1)) / Decimal(1000)
-
-
-def remainder_from_normal_dur(normal_dur: Decimal) -> tuple[Decimal, int]:
-    clamped = max(Decimal("0"), min(SLOT_SECONDS, normal_dur))
-    rem_sec = (SLOT_SECONDS - clamped).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
-    return rem_sec, dur_to_ms(rem_sec)
+def slot_remainder_dur(adjacent_dur: Decimal) -> Decimal:
+    rem = (SLOT_SECONDS - adjacent_dur).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    return rem if rem > Decimal("0") else SLOT_SECONDS
 
 
 def dt_to_decimal_sec(dt: datetime) -> Decimal:
@@ -419,6 +417,12 @@ def decimal_sec_to_epoch_ms(sec: Decimal, quantum_ms: int = ERA_QUANT_MS, roundi
     q = Decimal(quantum_ms)
     slots = (exact_ms / q).quantize(Decimal("1"), rounding=rounding)
     return int(slots * q)
+
+
+def slot_aligned_epoch_ms(sec: Decimal) -> int:
+    slot_ms = int(SLOT_SECONDS * Decimal(1000))
+    ms = decimal_sec_to_epoch_ms(sec, quantum_ms=ERA_QUANT_MS, rounding=ROUND_DOWN)
+    return (ms // slot_ms) * slot_ms
 
 
 def format_decimal_pdt(sec: Decimal) -> str:
@@ -485,9 +489,13 @@ def is_ad_entry(prefix: list[str], extinf: str, adv: list[str], seg_url: str) ->
 def tag_era_query_only(url: str, sec: Decimal, slot_idx: int) -> str:
     slot_epoch_ms = decimal_sec_to_epoch_ms(sec, quantum_ms=ERA_QUANT_MS, rounding=ROUND_DOWN)
     parts = urlsplit(url)
+    path = parts.path
+    if REWRITE_ERA_PATH:
+        aligned_ms = slot_aligned_epoch_ms(sec)
+        path = ERA_PATH_EPOCH_RE.sub(f"-{aligned_ms}", path)
     query_pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=False) if k != "ts"]
     query_pairs.append(("ts", f"{slot_epoch_ms}_{slot_idx}"))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_pairs), parts.fragment))
+    return urlunsplit((parts.scheme, parts.netloc, path, urlencode(query_pairs), parts.fragment))
 
 
 def extract_era_urls(ercdn_manifest: str | None, name: str, quality: str) -> list[str]:
@@ -520,6 +528,22 @@ def dedupe_consecutive_pdt(lines: list[str]) -> list[str]:
             last_pdt = line
         elif line.startswith("#EXTINF:"):
             last_pdt = None
+        cleaned.append(line)
+    return cleaned
+
+
+def collapse_adjacent_discontinuities(lines: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    prev_was_disc = False
+    for line in lines:
+        if DISCONT_RE.match(line.strip()):
+            if prev_was_disc:
+                continue
+            prev_was_disc = True
+            cleaned.append("#EXT-X-DISCONTINUITY")
+            continue
+        if line.strip():
+            prev_was_disc = False
         cleaned.append(line)
     return cleaned
 
@@ -574,11 +598,12 @@ def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
     in_ad_block = False
     out_items: list[dict[str, object]] = []
 
-    for item in items:
+    for idx, item in enumerate(items):
         tags: list[str] = list(item["tags"])  # type: ignore[arg-type]
         is_ad = bool(item["is_ad"])
         has_adv_in = bool(item["has_adv_in"])
         has_adv_out = bool(item["has_adv_out"])
+        next_is_ad = (idx + 1 < len(items)) and bool(items[idx + 1]["is_ad"])
 
         if has_adv_in or (is_ad and not in_ad_block):
             in_ad_block = True
@@ -590,6 +615,17 @@ def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
                 else:
                     kept.append(t)
             tags = kept
+
+        if in_ad_block and is_ad and not next_is_ad and (idx + 1 < len(items)):
+            next_tags = items[idx + 1]["tags"]  # type: ignore[index]
+            if isinstance(next_tags, list) and any(DISCONT_RE.match(t) for t in next_tags):
+                kept = []
+                for t in tags:
+                    if DISCONT_RE.match(t):
+                        removed_disc += 1
+                    else:
+                        kept.append(t)
+                tags = kept
 
         item["tags"] = tags
         out_items.append(item)
@@ -607,15 +643,27 @@ def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
             updated_header.append(h)
 
     cur_sec: Decimal | None = None
+    prev_dur: Decimal | None = None
     rendered: list[str] = list(updated_header)
 
     for idx, item in enumerate(out_items):
         pdt_raw = item["pdt"]
         dur = to_decimal_dur(item["dur"])  # type: ignore[arg-type]
+        is_ad = bool(item["is_ad"])
+        next_is_ad = (idx + 1 < len(out_items)) and bool(out_items[idx + 1]["is_ad"])
+
         if isinstance(pdt_raw, str):
             parsed = parse_pdt_decimal_sec(pdt_raw)
             if parsed is not None:
-                cur_sec = parsed
+                if cur_sec is None:
+                    cur_sec = parsed
+                else:
+                    expected_sec = cur_sec + (prev_dur if prev_dur is not None else Decimal("0"))
+                    gap = abs(parsed - expected_sec)
+                    if gap > MAX_PDT_GAP_SEC:
+                        cur_sec = expected_sec
+                    else:
+                        cur_sec = parsed
 
         for t in item["tags"]:  # type: ignore[arg-type]
             rendered.append(t)
@@ -626,22 +674,23 @@ def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
         ext_line = str(item["extinf"])
         url = str(item["url"])
 
-        if "ADV-IN=" in ext_line.upper() and "ADV-OUT=" in ext_line.upper():
-            has_next_ad = (idx + 1 < len(out_items)) and bool(out_items[idx + 1]["is_ad"])
-            if has_next_ad:
-                ext_line = re.sub(r",?ADV-OUT=\d+", "", ext_line, flags=re.IGNORECASE)
+        if "ADV-IN=" in ext_line.upper() and "ADV-OUT=" in ext_line.upper() and next_is_ad:
+            ext_line = re.sub(r",?ADV-OUT=\d+", "", ext_line, flags=re.IGNORECASE)
+        elif is_ad and not next_is_ad and "ADV-OUT=" not in ext_line.upper():
+            ext_line = f"{ext_line},ADV-OUT={dur_to_ms(dur)}"
 
         if is_era_url(url):
             url = tag_era_query_only(url, effective_sec, idx)
         elif url.endswith("?"):
             url = url[:-1]
 
+        prev_dur = dur
         cur_sec = effective_sec + dur
 
         rendered.append(ext_line)
         rendered.append(url)
 
-    return dedupe_consecutive_pdt(rendered)
+    return collapse_adjacent_discontinuities(dedupe_consecutive_pdt(rendered))
 
 
 def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
@@ -798,15 +847,36 @@ def splice_variant_with_ercdn(
     adv_idx = 0
     used_inner_disc = 0
     entry_disc_kept = False
-    last_adv_out_idx: int | None = None
+    prev_normal_dur: Decimal | None = None
+    crea_indices: list[int] = []
 
-    def _reset_crea() -> None:
-        nonlocal in_crea, adv_idx, used_inner_disc, entry_disc_kept, last_adv_out_idx
+    def _apply_crea_boundaries(next_normal_dur: Decimal | None) -> None:
+        if not crea_indices:
+            return
+        first_idx = crea_indices[0]
+        last_idx = crea_indices[-1]
+
+        if prev_normal_dur is not None and prev_normal_dur < SLOT_SECONDS:
+            f_dur, f_desc, f_adv = parse_extinf(out[first_idx])
+            out[first_idx] = format_extinf(slot_remainder_dur(prev_normal_dur), f_desc, f_adv)
+
+        l_dur, l_desc, l_adv = parse_extinf(out[last_idx])
+        if next_normal_dur is not None and next_normal_dur < SLOT_SECONDS:
+            exit_dur = slot_remainder_dur(next_normal_dur)
+        elif next_normal_dur == SLOT_SECONDS:
+            exit_dur = SLOT_SECONDS
+        else:
+            exit_dur = l_dur
+        out[last_idx] = format_extinf(exit_dur, l_desc, l_adv)
+
+    def _reset_crea(next_normal_dur: Decimal | None = None) -> None:
+        nonlocal in_crea, adv_idx, used_inner_disc, entry_disc_kept, crea_indices
+        _apply_crea_boundaries(next_normal_dur)
         in_crea = False
         adv_idx = 0
         used_inner_disc = 0
         entry_disc_kept = False
-        last_adv_out_idx = None
+        crea_indices = []
 
     for prefix, dur, desc, adv, raw_extinf, seg_url in items:
         is_ad = is_ad_entry(prefix, raw_extinf, adv, seg_url)
@@ -818,6 +888,7 @@ def splice_variant_with_ercdn(
                 adv_idx = 0
                 used_inner_disc = 0
                 entry_disc_kept = False
+                crea_indices = []
 
             era_url = era_urls[adv_idx % len(era_urls)] if is_crea_url(seg_url) else seg_url
             adv_tokens = list(adv)
@@ -839,38 +910,26 @@ def splice_variant_with_ercdn(
                     out.append(tag)
 
             out.append(format_extinf(dur, desc, adv_tokens))
-            last_adv_out_idx = len(out) - 1
+            crea_indices.append(len(out) - 1)
             out.append(era_url)
 
             if src_has_adv_out:
-                _reset_crea()
+                _reset_crea(None)
                 out.append("#EXT-X-DISCONTINUITY")
             continue
 
-        if in_crea and last_adv_out_idx is not None:
-            p_dur, p_desc, p_adv = parse_extinf(out[last_adv_out_idx])
-            _, rem_ms = remainder_from_normal_dur(dur)
-            out_ms = rem_ms if dur < SLOT_SECONDS and rem_ms > 0 else dur_to_ms(p_dur)
-            out[last_adv_out_idx] = format_extinf(
-                p_dur,
-                p_desc,
-                upsert_adv(p_adv, [f"ADV-OUT={out_ms}"]),
-            )
-            _reset_crea()
+        if in_crea:
+            _reset_crea(dur)
             if "#EXT-X-DISCONTINUITY" not in prefix:
                 out.append("#EXT-X-DISCONTINUITY")
 
         out.extend(prefix)
         out.append(format_extinf(dur, desc, adv))
         out.append(seg_url)
+        prev_normal_dur = dur
 
-    if in_crea and last_adv_out_idx is not None:
-        p_dur, p_desc, p_adv = parse_extinf(out[last_adv_out_idx])
-        out[last_adv_out_idx] = format_extinf(
-            p_dur,
-            p_desc,
-            upsert_adv(p_adv, [f"ADV-OUT={dur_to_ms(p_dur)}"]),
-        )
+    if in_crea:
+        _reset_crea(None)
 
     out = clean_ad_discontinuities_and_pdt(out)
 
@@ -994,6 +1053,7 @@ def segment_redirect(quality: str, sequence: int):
             target = SEQ_URL_MAP.get((quality, sequence), "")
     if not target.startswith(("http://", "https://")):
         abort(404)
+
 
 
     return redirect(target, code=302)
